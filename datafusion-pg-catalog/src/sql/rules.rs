@@ -17,7 +17,6 @@ use datafusion::sql::sqlparser::ast::FunctionArgExpr;
 use datafusion::sql::sqlparser::ast::FunctionArgumentList;
 use datafusion::sql::sqlparser::ast::FunctionArguments;
 use datafusion::sql::sqlparser::ast::Ident;
-use datafusion::sql::sqlparser::ast::LimitClause;
 use datafusion::sql::sqlparser::ast::ObjectName;
 use datafusion::sql::sqlparser::ast::ObjectNamePart;
 use datafusion::sql::sqlparser::ast::OrderByKind;
@@ -1061,10 +1060,15 @@ impl SqlStatementRewriteRule for RewriteRegCastToSubquery {
     }
 }
 
-/// A processor to replace unsupported subquery from projection with NULL.
+/// A processor to replace a correlated subquery in the projection, which
+/// DataFusion can't plan there, with NULL.
 ///
-/// It will also add `LIMIT 1` to supported subquery to ensure it returns scalar
-/// value.
+/// A subquery is correlated when a qualified column names a relation outside
+/// it. Every relation the subquery reads, at any depth, counts as its own: a
+/// table by its alias, or unaliased by its name with or without its schema; a
+/// derived table, function or `UNNEST` by its alias. A placeholder is a value,
+/// not a correlation. An uncorrelated subquery is left as written, so one that
+/// returns more than one row is refused, as Postgres refuses it.
 #[derive(Debug)]
 pub struct RemoveSubqueryFromProjection;
 
@@ -1072,43 +1076,54 @@ struct RemoveSubqueryFromProjectionVisitor;
 
 impl RemoveSubqueryFromProjectionVisitor {
     fn has_correlation(&self, query: &Query) -> bool {
-        if let SetExpr::Select(select) = &*query.body {
-            let table_aliases: HashSet<String> = select
-                .from
-                .iter()
-                .flat_map(|twj| {
-                    let mut aliases = HashSet::new();
-                    Self::collect_table_aliases_from_table_factor(&twj.relation, &mut aliases);
-                    for join in &twj.joins {
-                        Self::collect_table_aliases_from_table_factor(&join.relation, &mut aliases);
-                    }
-                    aliases
-                })
-                .collect();
-
-            let mut has_correlation = false;
-            let mut visitor = CorrelationCheckVisitor(&mut has_correlation, &table_aliases);
-            let _ = datafusion::logical_expr::sqlparser::ast::Visit::visit(query, &mut visitor);
-            has_correlation
-        } else {
-            false
-        }
+        let mut relations = RelationNames(HashSet::new());
+        let _ = datafusion::logical_expr::sqlparser::ast::Visit::visit(query, &mut relations);
+        let mut has_correlation = false;
+        let mut visitor = CorrelationCheckVisitor(&mut has_correlation, &relations.0);
+        let _ = datafusion::logical_expr::sqlparser::ast::Visit::visit(query, &mut visitor);
+        has_correlation
     }
+}
 
-    fn has_limit(&self, query: &Query) -> bool {
-        query.limit_clause.is_some() || query.fetch.is_some()
+/// An identifier as Postgres compares it: folded to lower case unless quoted.
+fn folded(ident: &Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_lowercase()
     }
+}
 
-    fn collect_table_aliases_from_table_factor(
-        table_factor: &TableFactor,
-        aliases: &mut HashSet<String>,
-    ) {
-        if let TableFactor::Table {
-            alias: Some(alias), ..
-        } = table_factor
-        {
-            aliases.insert(alias.name.value.clone());
+/// The names a qualified column can use for the relations a query reads.
+struct RelationNames(HashSet<String>);
+
+impl Visitor for RelationNames {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        let alias = match factor {
+            TableFactor::Table { name, alias, .. } => {
+                let parts: Vec<String> = name
+                    .0
+                    .iter()
+                    .filter_map(|part| part.as_ident().map(folded))
+                    .collect();
+                for i in 0..parts.len() {
+                    self.0.insert(parts[i..].join("."));
+                }
+                alias.as_ref()
+            }
+            TableFactor::Derived { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::UNNEST { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::NestedJoin { alias, .. } => alias.as_ref(),
+            _ => None,
+        };
+        if let Some(alias) = alias {
+            self.0.insert(folded(&alias.name));
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -1118,20 +1133,13 @@ impl Visitor for CorrelationCheckVisitor<'_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        match expr {
-            Expr::Value(ValueWithSpan {
-                value: Value::Placeholder(_placeholder),
-                ..
-            }) => {
+        if let Expr::CompoundIdentifier(idents) = expr
+            && idents.len() > 1
+        {
+            let qualifier: Vec<String> = idents[..idents.len() - 1].iter().map(folded).collect();
+            if !self.1.contains(&qualifier[0]) && !self.1.contains(&qualifier.join(".")) {
                 *self.0 = true;
             }
-            Expr::CompoundIdentifier(idents) if !idents.is_empty() => {
-                let table_name = &idents[0].value;
-                if !self.1.contains(table_name) {
-                    *self.0 = true;
-                }
-            }
-            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -1143,38 +1151,12 @@ impl VisitorMut for RemoveSubqueryFromProjectionVisitor {
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         if let SetExpr::Select(select) = query.body.as_mut() {
             for projection in &mut select.projection {
-                match projection {
-                    SelectItem::UnnamedExpr(expr) => {
-                        if let Expr::Subquery(subquery) = expr {
-                            if self.has_correlation(subquery) {
-                                *expr = Expr::Value(Value::Null.with_empty_span());
-                            } else if !self.has_limit(subquery) {
-                                subquery.limit_clause = Some(LimitClause::LimitOffset {
-                                    limit: Some(Expr::Value(
-                                        Value::Number("1".to_string(), false).with_empty_span(),
-                                    )),
-                                    offset: None,
-                                    limit_by: vec![],
-                                });
-                            }
-                        }
-                    }
-                    SelectItem::ExprWithAlias { expr, .. } => {
-                        if let Expr::Subquery(subquery) = expr {
-                            if self.has_correlation(subquery) {
-                                *expr = Expr::Value(Value::Null.with_empty_span());
-                            } else if !self.has_limit(subquery) {
-                                subquery.limit_clause = Some(LimitClause::LimitOffset {
-                                    limit: Some(Expr::Value(
-                                        Value::Number("1".to_string(), false).with_empty_span(),
-                                    )),
-                                    offset: None,
-                                    limit_by: vec![],
-                                });
-                            }
-                        }
-                    }
-                    _ => {}
+                if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } =
+                    projection
+                    && let Expr::Subquery(subquery) = expr
+                    && self.has_correlation(subquery)
+                {
+                    *expr = Expr::Value(Value::Null.with_empty_span());
                 }
             }
         }
@@ -1540,7 +1522,7 @@ mod tests {
         assert_rewrite!(
             &rules,
             "SELECT id, (SELECT COUNT(*) FROM pg_catalog.pg_attribute) AS attr_count FROM pg_catalog.pg_class",
-            "SELECT id, (SELECT COUNT(*) FROM pg_catalog.pg_attribute LIMIT 1) AS attr_count FROM pg_catalog.pg_class"
+            "SELECT id, (SELECT COUNT(*) FROM pg_catalog.pg_attribute) AS attr_count FROM pg_catalog.pg_class"
         );
     }
 
@@ -1576,13 +1558,46 @@ mod tests {
         assert_rewrite!(
             &rules,
             "SELECT (SELECT 1) AS constant",
-            "SELECT (SELECT 1 LIMIT 1) AS constant"
+            "SELECT (SELECT 1) AS constant"
         );
 
         assert_rewrite!(
             &rules,
             "SELECT (SELECT 'value') AS str_val",
-            "SELECT (SELECT 'value' LIMIT 1) AS str_val"
+            "SELECT (SELECT 'value') AS str_val"
+        );
+    }
+
+    // A subquery reading only its own relations, named any way Postgres
+    // allows, is kept: replaced with NULL it would answer wrong.
+    #[test]
+    fn test_keep_subquery_naming_its_own_relations() {
+        let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
+            vec![Arc::new(RemoveSubqueryFromProjection)];
+
+        for sql in [
+            "SELECT (SELECT t.a FROM t)",
+            "SELECT (SELECT T.a FROM public.t)",
+            "SELECT (SELECT public.t.a FROM public.t)",
+            "SELECT (SELECT d.v FROM (SELECT 1 AS v) AS d)",
+            "SELECT (SELECT u.v FROM UNNEST(ARRAY[1]) AS u (v))",
+            "SELECT (SELECT t.a FROM t WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a > t.a))",
+            "SELECT (SELECT t.a FROM t WHERE t.a = $1)",
+        ] {
+            assert_rewrite!(&rules, sql, sql);
+        }
+    }
+
+    // A subquery naming a relation of the outer query is still replaced.
+    #[test]
+    fn test_remove_subquery_naming_an_outer_relation() {
+        let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
+            vec![Arc::new(RemoveSubqueryFromProjection)];
+
+        assert_rewrite!(
+            &rules,
+            "SELECT (SELECT t.a FROM t WHERE t.b = o.b) FROM o",
+            "SELECT NULL FROM o"
         );
     }
 
