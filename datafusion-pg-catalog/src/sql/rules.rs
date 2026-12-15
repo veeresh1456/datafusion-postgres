@@ -1065,10 +1065,12 @@ impl SqlStatementRewriteRule for RewriteRegCastToSubquery {
 ///
 /// A subquery is correlated when a qualified column names a relation outside
 /// it. Every relation the subquery reads, at any depth, counts as its own: a
-/// table by its alias, or unaliased by its name with or without its schema; a
-/// derived table, function or `UNNEST` by its alias. A placeholder is a value,
-/// not a correlation. An uncorrelated subquery is left as written, so one that
-/// returns more than one row is refused, as Postgres refuses it.
+/// table by its name, with or without its schema, and by its alias; a derived
+/// table, function or `UNNEST` by its alias. A name that may be its own counts
+/// as its own: kept, a subquery DataFusion can't plan fails, where NULL would
+/// answer wrong. A placeholder is a value, not a correlation. An uncorrelated
+/// subquery is left as written, so one that returns more than one row is
+/// refused, as Postgres refuses it.
 #[derive(Debug)]
 pub struct RemoveSubqueryFromProjection;
 
@@ -1137,7 +1139,8 @@ impl Visitor for CorrelationCheckVisitor<'_> {
             && idents.len() > 1
         {
             let qualifier: Vec<String> = idents[..idents.len() - 1].iter().map(folded).collect();
-            if !self.1.contains(&qualifier[0]) && !self.1.contains(&qualifier.join(".")) {
+            let own = |name: &String| self.1.contains(name);
+            if !(qualifier.iter().any(own) || own(&qualifier.join("."))) {
                 *self.0 = true;
             }
         }
