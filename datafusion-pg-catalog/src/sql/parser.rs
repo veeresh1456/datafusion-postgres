@@ -13,7 +13,6 @@ use super::rules::CurrentUserVariableToSessionUserFunctionCall;
 use super::rules::FixArrayLiteral;
 use super::rules::FixVersionColumnName;
 use super::rules::PrependUnqualifiedPgTableName;
-use super::rules::RemoveSubqueryFromProjection;
 use super::rules::ResolveUnqualifiedIdentifier;
 use super::rules::RewriteArrayAnyAllOperation;
 use super::rules::RewritePgCatalogOperator;
@@ -323,10 +322,8 @@ impl PostgresCompatibilityParser {
             Arc::new(StripCollate),
             Arc::new(RewritePgCatalogOperator),
             // Resolve forward oid-alias casts (`'x'::regclass`, ...) to oid
-            // values BEFORE RemoveSubqueryFromProjection runs, which sees
-            // the scalar subqueries it emits as uncorrelated and keeps them.
+            // values.
             Arc::new(RewriteRegCastToSubquery::new()),
-            Arc::new(RemoveSubqueryFromProjection),
             Arc::new(FixVersionColumnName),
         ];
 
