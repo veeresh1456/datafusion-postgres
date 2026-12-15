@@ -321,7 +321,9 @@ mod tests {
     #[tokio::test]
     async fn psql_shapes_are_null() -> Result<()> {
         let ctx = with_table().await?;
-        let default = "SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
+        // The bare name: the crate's own context has no `pg_catalog.` function names, which the server's
+        // statement rewrite strips (tests/psql.rs runs psql's text through it).
+        let default = "SELECT pg_get_expr(d.adbin, d.adrelid, true) \
                        FROM pg_catalog.pg_attrdef d \
                        WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef";
         null_in_one_row(&ctx, &over_attribute(default)).await?;
