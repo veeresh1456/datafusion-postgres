@@ -5,20 +5,18 @@
 //! and could not decorrelate even if aggregated (its conditions are not all
 //! plain equalities).
 //!
-//! One of psql's two shapes (`null_valued`), reading nothing outside
-//! `pg_catalog` at any depth, is replaced with NULL: this catalog has no column
-//! defaults (pg_attrdef is empty) and no column collation other than its
-//! type's own, so NULL is the value Postgres gives them. Any other, a pg_class
-//! or plain pg_collation lookup too, is refused as not supported, typed, never
-//! answered.
-//! Once column defaults or collations exist, this must give way to real
-//! decorrelation.
+//! Exactly psql's two shapes, correlated with `pg_catalog.pg_attribute`, are
+//! replaced with NULL: this catalog has no column defaults (pg_attrdef is
+//! empty) and no column collation other than its type's own, so NULL is the
+//! value Postgres gives them. Any other, a pg_class or plain pg_collation
+//! lookup too, is refused as not supported, typed, never answered. Once column
+//! defaults or collations exist, this must give way to real decorrelation.
 
 use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{DataFusionError, JoinType, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Subquery};
@@ -29,7 +27,8 @@ use datafusion::optimizer::AnalyzerRule;
 pub struct NullCatalogSubqueries;
 
 /// Whether DataFusion refuses the correlated scalar subquery `plan` for not
-/// being aggregated: the condition of DataFusion's `check_subquery_expr`.
+/// being aggregated: the condition of DataFusion's `check_subquery_expr`, a
+/// GROUP BY with no aggregate counting as none.
 fn refused(plan: &LogicalPlan) -> bool {
     let mut inner = plan;
     loop {
@@ -40,97 +39,202 @@ fn refused(plan: &LogicalPlan) -> bool {
         };
     }
     let aggregated = match inner {
-        LogicalPlan::Aggregate(_) => true,
-        LogicalPlan::Filter(f) => matches!(f.input.as_ref(), LogicalPlan::Aggregate(_)),
+        LogicalPlan::Aggregate(a) => !a.aggr_expr.is_empty(),
+        LogicalPlan::Filter(f) => {
+            matches!(f.input.as_ref(), LogicalPlan::Aggregate(a) if !a.aggr_expr.is_empty())
+        }
         _ => false,
     };
     !aggregated && !plan.max_rows().is_some_and(|rows| rows <= 1)
 }
 
-/// Whether NULL is `plan`'s value, as it is for psql's two subqueries: it
-/// reads only `pg_catalog.pg_attrdef` (empty: no column has a default), or
-/// only `pg_catalog.pg_collation` and `pg_catalog.pg_type` with the condition
-/// `<outer>.attcollation <> typcollation` (no column has a collation but its
-/// type's own; pg_collation itself holds Postgres's collations, so a plain
-/// lookup by oid has a value and is refused).
-fn null_valued(plan: &LogicalPlan) -> bool {
-    let mut tables = Vec::new();
-    let mut only = true;
-    let mut own_collation = false;
-    let _ = plan.apply_with_subqueries(|node| {
-        match node {
-            LogicalPlan::TableScan(scan) if scan.table_name.schema() == Some("pg_catalog") => {
-                tables.push(scan.table_name.table().to_owned());
+/// A pg_catalog table read as a relation: the name the query gives it (its
+/// alias, or the scan's own name) and the table's.
+fn catalog_scan(plan: &LogicalPlan) -> Option<(&TableReference, &str)> {
+    let (name, scan) = match plan {
+        LogicalPlan::SubqueryAlias(a) => match a.input.as_ref() {
+            LogicalPlan::TableScan(scan) => (&a.alias, scan),
+            _ => return None,
+        },
+        LogicalPlan::TableScan(scan) => (&scan.table_name, scan),
+        _ => return None,
+    };
+    match scan.table_name.schema() {
+        Some("pg_catalog") => Some((name, scan.table_name.table())),
+        _ => None,
+    }
+}
+
+/// The names `node`'s inputs give `pg_catalog.pg_attribute`, at the node's own
+/// level: not inside a derived table, whose names it can't see.
+fn attribute_names(node: &LogicalPlan) -> Vec<TableReference> {
+    let mut names = Vec::new();
+    for input in node.inputs() {
+        let _ = input.apply(|p| {
+            if let Some((name, table)) = catalog_scan(p) {
+                if table == "pg_attribute" {
+                    names.push(name.clone());
+                }
+                return Ok(TreeNodeRecursion::Jump);
             }
-            LogicalPlan::TableScan(_) => only = false,
-            other => only &= !other.inputs().is_empty(),
+            Ok(match p {
+                LogicalPlan::SubqueryAlias(_) => TreeNodeRecursion::Jump,
+                _ => TreeNodeRecursion::Continue,
+            })
+        });
+    }
+    names
+}
+
+/// psql's default shape: it reads only pg_attrdef, which is empty, through
+/// nodes that give no row from no rows (no aggregate), so it has no row.
+fn reads_no_default(plan: &LogicalPlan) -> bool {
+    let mut empty = true;
+    let _ = plan.apply(|p| {
+        if let Some((_, table)) = catalog_scan(p) {
+            empty &= table == "pg_attrdef";
+            return Ok(TreeNodeRecursion::Jump);
         }
-        own_collation |= node.expressions().iter().any(not_own_collation);
-        Ok(match only {
+        empty &= matches!(
+            p,
+            LogicalPlan::Projection(_)
+                | LogicalPlan::Filter(_)
+                | LogicalPlan::Join(_)
+                | LogicalPlan::Union(_)
+                | LogicalPlan::Sort(_)
+                | LogicalPlan::Limit(_)
+                | LogicalPlan::Distinct(_)
+                | LogicalPlan::Window(_)
+        );
+        Ok(match empty {
             true => TreeNodeRecursion::Continue,
             false => TreeNodeRecursion::Stop,
         })
     });
-    let all = |names: &[&str]| tables.iter().all(|t| names.contains(&t.as_str()));
-    let reads = |name: &str| tables.iter().any(|t| t == name);
-    only && ((reads("pg_attrdef") && all(&["pg_attrdef"]))
-        || (reads("pg_collation") && all(&["pg_collation", "pg_type"]) && own_collation))
+    empty
 }
 
-/// Whether `expr` holds the conjunct `<outer>.attcollation <> <inner>.typcollation`.
-fn not_own_collation(expr: &Expr) -> bool {
-    let bare = |e: &Expr| match e {
-        Expr::Cast(c) => c.expr.as_ref().clone(),
-        Expr::TryCast(c) => c.expr.as_ref().clone(),
-        other => other.clone(),
+/// psql's collation shape: `SELECT .. FROM pg_collation c, pg_type t WHERE
+/// c.oid = o.attcollation AND t.oid = o.atttypid AND o.attcollation <>
+/// t.typcollation`, `o` one of `outer`. No row passes: a column's collation is
+/// its type's own, or 0, which no collation has.
+fn reads_no_collation(plan: &LogicalPlan, outer: &[TableReference]) -> bool {
+    let mut inner = plan;
+    while let LogicalPlan::Projection(p) = inner {
+        inner = &p.input;
+    }
+    let LogicalPlan::Filter(f) = inner else {
+        return false;
     };
-    split_conjunction(expr).into_iter().any(|e| match e {
-        Expr::BinaryExpr(b) if b.op == Operator::NotEq => {
-            let (l, r) = (bare(b.left.as_ref()), bare(b.right.as_ref()));
-            let named = |outer: &Expr, inner: &Expr| {
-                matches!(outer, Expr::OuterReferenceColumn(_, c) if c.name == "attcollation")
-                    && matches!(inner, Expr::Column(c) if c.name == "typcollation")
-            };
-            named(&l, &r) || named(&r, &l)
-        }
-        _ => false,
+    let LogicalPlan::Join(j) = f.input.as_ref() else {
+        return false;
+    };
+    let (Some(l), Some(r)) = (catalog_scan(&j.left), catalog_scan(&j.right)) else {
+        return false;
+    };
+    let (c, t) = match (l.1, r.1) {
+        ("pg_collation", "pg_type") => (l.0, r.0),
+        ("pg_type", "pg_collation") => (r.0, l.0),
+        _ => return false,
+    };
+    let conjuncts = split_conjunction(&f.predicate);
+    let has = |op, inner: (&TableReference, &str), outer: (&TableReference, &str)| {
+        conjuncts.iter().any(|e| compares(e, op, inner, outer))
+    };
+    j.join_type == JoinType::Inner
+        && outer.iter().any(|o| {
+            has(Operator::Eq, (c, "oid"), (o, "attcollation"))
+                && has(Operator::Eq, (t, "oid"), (o, "atttypid"))
+                && has(Operator::NotEq, (t, "typcollation"), (o, "attcollation"))
+        })
+}
+
+/// Whether `e` is `inner <op> outer`, either way round, a cast on either side.
+fn compares(
+    e: &Expr,
+    op: Operator,
+    (inner, inner_col): (&TableReference, &str),
+    (outer, outer_col): (&TableReference, &str),
+) -> bool {
+    let Expr::BinaryExpr(b) = e else {
+        return false;
+    };
+    let is_inner = |e: &Expr| {
+        matches!(uncast(e), Expr::Column(c)
+            if c.name == inner_col && c.relation.as_ref() == Some(inner))
+    };
+    let is_outer = |e: &Expr| {
+        matches!(uncast(e), Expr::OuterReferenceColumn(_, c)
+            if c.name == outer_col && c.relation.as_ref() == Some(outer))
+    };
+    let (left, right) = (b.left.as_ref(), b.right.as_ref());
+    b.op == op && ((is_inner(left) && is_outer(right)) || (is_outer(left) && is_inner(right)))
+}
+
+/// `e` without one cast around it.
+fn uncast(e: &Expr) -> &Expr {
+    match e {
+        Expr::Cast(c) => c.expr.as_ref(),
+        Expr::TryCast(c) => c.expr.as_ref(),
+        other => other,
+    }
+}
+
+/// Whether every outer column `subquery` uses is one of `outer`'s.
+fn of_attributes(subquery: &Subquery, outer: &[TableReference]) -> bool {
+    subquery.outer_ref_columns.iter().all(|e| {
+        matches!(e, Expr::OuterReferenceColumn(_, c)
+            if c.relation.as_ref().is_some_and(|r| outer.contains(r)))
     })
 }
 
-fn rewrite(e: Expr) -> Result<Transformed<Expr>> {
-    let Expr::ScalarSubquery(Subquery {
-        subquery,
-        outer_ref_columns,
-        spans,
-    }) = e
-    else {
+fn rewrite(e: Expr, outer: &[TableReference]) -> Result<Transformed<Expr>> {
+    let Expr::ScalarSubquery(subquery) = e else {
         return Ok(Transformed::no(e));
     };
-    if outer_ref_columns.is_empty() || !refused(&subquery) {
-        let kept = Subquery {
-            subquery,
-            outer_ref_columns,
-            spans,
-        };
-        return Ok(Transformed::no(Expr::ScalarSubquery(kept)));
+    if subquery.outer_ref_columns.is_empty() || !refused(&subquery.subquery) {
+        return Ok(Transformed::no(Expr::ScalarSubquery(subquery)));
     }
-    if !null_valued(&subquery) {
+    let plan = subquery.subquery.as_ref();
+    let null_valued = !outer.is_empty()
+        && of_attributes(&subquery, outer)
+        && (reads_no_default(plan) || reads_no_collation(plan, outer));
+    let field = subquery.subquery.schema().fields().first();
+    let (true, Some(field)) = (null_valued, field) else {
         return Err(DataFusionError::NotImplemented(
             "a correlated scalar subquery without an aggregate".to_owned(),
         ));
-    }
-    let field = subquery.schema().field(0);
+    };
     let null = ScalarValue::try_from(field.data_type())?;
     Ok(Transformed::yes(Expr::Literal(null, None)))
+}
+
+/// Whether one of `plan`'s own expressions holds a correlated scalar subquery.
+fn correlated(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.apply_expressions(|e| {
+        found = e.exists(|e| {
+            Ok(matches!(e, Expr::ScalarSubquery(s) if !s.outer_ref_columns.is_empty()))
+        })?;
+        Ok(match found {
+            true => TreeNodeRecursion::Stop,
+            false => TreeNodeRecursion::Continue,
+        })
+    });
+    found
 }
 
 impl AnalyzerRule for NullCatalogSubqueries {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
+            if !correlated(&plan) {
+                return Ok(Transformed::no(plan));
+            }
+            let outer = attribute_names(&plan);
             let names = NamePreserver::new(&plan);
             let rewritten = plan.map_expressions(|expr| {
                 let name = names.save(&expr);
-                let t = expr.transform_up(rewrite)?;
+                let t = expr.transform_up(|e| rewrite(e, &outer))?;
                 Ok(t.update_data(|e| name.restore(e)))
             })?;
             match rewritten.transformed {
@@ -192,47 +296,100 @@ mod tests {
         );
     }
 
-    // psql's `\d` default and collation shapes answer NULL, as Postgres does
-    // for a column with no default and its type's own collation.
-    #[tokio::test]
-    async fn psql_shapes_are_null() -> Result<()> {
-        let ctx = context();
-        let default = "SELECT o.a, (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
-                       FROM pg_catalog.pg_attrdef d WHERE d.adrelid = o.a AND o.a > 0) \
-                       FROM (VALUES (1)) AS o(a)";
-        null_in_one_row(&ctx, default).await?;
-        let collation = "SELECT a.atttypid, (SELECT c.collname \
-                         FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
-                         WHERE c.oid = a.attcollation AND t.oid = a.atttypid \
-                         AND a.attcollation <> t.typcollation) \
-                         FROM (VALUES (100, 25)) AS a(attcollation, atttypid)";
-        null_in_one_row(&ctx, collation).await
-    }
-
-    // A catalog lookup that has a value (pg_class's name, a collation's name
-    // by oid) is refused as not supported, never answered NULL.
-    #[tokio::test]
-    async fn catalog_lookup_with_a_value_is_refused() {
-        let ctx = context();
-        let relname = "SELECT (SELECT c.relname FROM pg_catalog.pg_class c WHERE c.oid = o.a) \
-                       FROM (VALUES (1)) AS o(a)";
-        refused(&ctx, relname).await;
-        let collname = "SELECT (SELECT c.collname FROM pg_catalog.pg_collation c \
-                        WHERE c.oid = a.attcollation) FROM (VALUES (100)) AS a(attcollation)";
-        refused(&ctx, collname).await;
-    }
-
-    // Any other relation is refused as not supported, never answered NULL.
-    #[tokio::test]
-    async fn subquery_over_other_relations_is_refused() -> Result<()> {
+    /// A context with one user table, `t`, whose `column2` is one row of
+    /// pg_attribute.
+    async fn with_table() -> Result<SessionContext> {
         let ctx = context();
         ctx.sql("CREATE TABLE t AS VALUES (1, 'one'), (1, 'uno')")
             .await?
             .collect()
             .await?;
+        Ok(ctx)
+    }
+
+    /// `subquery` as psql's column query holds it: in the select list over
+    /// `pg_catalog.pg_attribute a`, for t's `column2`.
+    fn over_attribute(subquery: &str) -> String {
+        format!(
+            "SELECT a.attname, ({subquery}) FROM pg_catalog.pg_attribute a \
+             WHERE a.attname = 'column2'"
+        )
+    }
+
+    // psql's `\d` default and collation shapes answer NULL, as Postgres does
+    // for a column with no default and its type's own collation.
+    #[tokio::test]
+    async fn psql_shapes_are_null() -> Result<()> {
+        let ctx = with_table().await?;
+        let default = "SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
+                       FROM pg_catalog.pg_attrdef d \
+                       WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef";
+        null_in_one_row(&ctx, &over_attribute(default)).await?;
+        let collation = "SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
+                         WHERE c.oid = a.attcollation AND t.oid = a.atttypid \
+                         AND a.attcollation <> t.typcollation";
+        null_in_one_row(&ctx, &over_attribute(collation)).await
+    }
+
+    // A catalog lookup that has a value (pg_class's name, a collation's name
+    // by oid) is refused as not supported, never answered NULL.
+    #[tokio::test]
+    async fn catalog_lookup_with_a_value_is_refused() -> Result<()> {
+        let ctx = with_table().await?;
+        let relname = "SELECT c.relname FROM pg_catalog.pg_class c WHERE c.oid = a.attrelid";
+        refused(&ctx, &over_attribute(relname)).await;
+        let collname =
+            "SELECT c.collname FROM pg_catalog.pg_collation c WHERE c.oid = a.attcollation";
+        refused(&ctx, &over_attribute(collname)).await;
+        Ok(())
+    }
+
+    // Shapes near psql's that Postgres answers with a value or 21000 are
+    // refused, never answered NULL.
+    #[tokio::test]
+    async fn near_psql_shapes_are_refused() -> Result<()> {
+        let ctx = with_table().await?;
+        // The collation shape over an outer VALUES: int4's typcollation is 0, so
+        // Postgres gives 'default'.
+        let values = "SELECT (SELECT c.collname \
+                      FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
+                      WHERE c.oid = a.attcollation AND t.oid = a.atttypid \
+                      AND a.attcollation <> t.typcollation) \
+                      FROM (VALUES (100, 23)) AS a(attcollation, atttypid)";
+        refused(&ctx, values).await;
+        // Without `t.oid = a.atttypid`: every other type joins (21000).
+        let no_type = "SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t \
+                       WHERE c.oid = a.attcollation AND a.attcollation <> t.typcollation";
+        refused(&ctx, &over_attribute(no_type)).await;
+        // The `<>` inside a nested EXISTS, not the subquery's own condition.
+        let nested = "SELECT c.collname FROM pg_catalog.pg_collation c \
+                      WHERE c.oid = a.attcollation AND EXISTS (SELECT 1 FROM pg_catalog.pg_type t \
+                      WHERE a.attcollation <> t.typcollation)";
+        refused(&ctx, &over_attribute(nested)).await;
+        // Two counts of the empty pg_attrdef: two rows (21000).
+        let union = "SELECT count(*) FROM pg_catalog.pg_attrdef d WHERE d.adrelid = a.attrelid \
+                     UNION ALL \
+                     SELECT count(*) FROM pg_catalog.pg_attrdef d WHERE d.adnum = a.attnum";
+        refused(&ctx, &over_attribute(union)).await;
+        // A count under a LEFT JOIN: one row, 0.
+        let left = "SELECT x.n FROM (SELECT count(*) AS n FROM pg_catalog.pg_attrdef) x \
+                    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid";
+        refused(&ctx, &over_attribute(left)).await;
+        Ok(())
+    }
+
+    // Any other relation is refused as not supported, never answered NULL;
+    // also a GROUP BY with no aggregate, which DataFusion does not take as
+    // aggregated.
+    #[tokio::test]
+    async fn subquery_over_other_relations_is_refused() -> Result<()> {
+        let ctx = with_table().await?;
         let sql =
             "SELECT (SELECT t.column2 FROM t WHERE t.column1 = o.a) FROM (VALUES (1)) AS o(a)";
         refused(&ctx, sql).await;
+        let grouped = "SELECT (SELECT t.column1 FROM t WHERE t.column1 = o.a GROUP BY t.column1) \
+                       FROM (VALUES (1)) AS o(a)";
+        refused(&ctx, grouped).await;
         Ok(())
     }
 }
