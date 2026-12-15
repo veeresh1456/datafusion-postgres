@@ -24,7 +24,8 @@ where
 }
 
 /// Plan and run the parsed `statement` from its syntax tree, as the extended
-/// protocol's Parse does, honoring `statement_timeout`. Printed and parsed
+/// protocol's Parse does, honoring `statement_timeout`; an EXPLAIN with
+/// options from its text. Printed and parsed
 /// again, a statement can lose what the rewrite rules gave it: a lambda prints
 /// as `x -> e`, which the PostgreSQL dialect reads as the JSON arrow.
 pub(crate) async fn execute_parsed<C>(
@@ -35,6 +36,16 @@ pub(crate) async fn execute_parsed<C>(
 where
     C: ClientInfo + ?Sized,
 {
+    // DataFusion plans a parsed EXPLAIN without its parenthesized options
+    // (`EXPLAIN (ANALYZE, VERBOSE) q`); its own parser reads them from text.
+    if let datafusion::sql::sqlparser::ast::Statement::Explain {
+        options: Some(options),
+        ..
+    } = &statement
+        && !options.is_empty()
+    {
+        return timed(client, session_context.sql(&statement.to_string())).await;
+    }
     let statement = datafusion::sql::parser::Statement::Statement(Box::new(statement));
     timed(client, async {
         let plan = session_context.state().statement_to_plan(statement).await?;
