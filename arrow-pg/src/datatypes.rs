@@ -205,6 +205,13 @@ pub fn is_int2vector_field(field: &Field) -> bool {
         && matches!(field.data_type(), DataType::List(item) if item.data_type() == &DataType::Int16)
 }
 
+/// A list of Int32 whose item is tagged [`PG_OID_ALIAS_KEY`] = `oid`.
+pub fn is_oid_list(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::List(item)
+        if item.data_type() == &DataType::Int32
+            && item.metadata().get(PG_OID_ALIAS_KEY).is_some_and(|k| k == "oid"))
+}
+
 /// Map an oid-alias kind name ([`PG_OID_ALIAS_KEY`] value) to its Postgres
 /// [`Type`], e.g. `"oid"` -> OID 26, `"regtype"` -> OID 2206.
 ///
@@ -283,6 +290,12 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
 
     if is_int2vector_field(field) {
         return Ok(Type::INT2_VECTOR);
+    }
+
+    // A list of Int32 whose item is tagged `pg.oid_alias = oid` (`array_agg`
+    // of a catalog oid) is Postgres's oid[] (OID 1028), not int4[].
+    if is_oid_list(field.data_type()) {
+        return Ok(Type::OID_ARRAY);
     }
 
     // A field tagged `pg.type` = `void` (a function that returns nothing,

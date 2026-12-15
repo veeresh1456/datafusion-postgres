@@ -126,6 +126,16 @@ pub fn encode_list<T: Encoder>(
             encoder.encode_field(&get_i16_list_value(&arr), pg_field)?;
             Ok(())
         }
+        // An oid[] (a list tagged so, `datatypes::is_oid_list`) is sent as
+        // oids, which Postgres holds unsigned; the i32 encoding takes int4 only.
+        DataType::Int32 if pg_field.datatype() == &pgwire::api::Type::OID_ARRAY => {
+            let oids: Vec<Option<u32>> = get_i32_list_value(&arr)
+                .into_iter()
+                .map(|v| v.map(|v| v as u32))
+                .collect();
+            encoder.encode_field(&oids, pg_field)?;
+            Ok(())
+        }
         DataType::Int32 => {
             encoder.encode_field(&get_i32_list_value(&arr), pg_field)?;
             Ok(())

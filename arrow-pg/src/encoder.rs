@@ -263,6 +263,42 @@ impl ToSqlText for Void {
     }
 }
 
+/// An int2vector's text, written as it is: pgwire quotes a text containing a
+/// space when its type is an array (`Kind::Array`), which int2vector is in
+/// postgres-types, so `1 3` would go out as `"1 3"`; Postgres's int2vectorout
+/// writes no quotes.
+#[derive(Debug)]
+struct Int2VectorText(String);
+
+impl ToSql for Int2VectorText {
+    fn to_sql(
+        &self,
+        _ty: &postgres_types::Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(postgres_types::IsNull::No)
+    }
+
+    fn accepts(ty: &postgres_types::Type) -> bool {
+        ty == &postgres_types::Type::INT2_VECTOR
+    }
+
+    postgres_types::to_sql_checked!();
+}
+
+impl ToSqlText for Int2VectorText {
+    fn to_sql_text(
+        &self,
+        _ty: &postgres_types::Type,
+        out: &mut bytes::BytesMut,
+        _options: &pgwire::types::format::FormatOptions,
+    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(postgres_types::IsNull::No)
+    }
+}
+
 fn encode_int2vector_text<T: Encoder>(
     encoder: &mut T,
     arr: &Arc<dyn Array>,
@@ -287,7 +323,7 @@ fn encode_int2vector_text<T: Encoder>(
         .iter()
         .map(|v| v.map_or_else(|| "NULL".to_string(), |v| v.to_string()))
         .collect();
-    encoder.encode_field(&Some(text.join(" ")), pg_field)
+    encoder.encode_field(&Int2VectorText(text.join(" ")), pg_field)
 }
 
 /// A timestamp, time or interval whose text drops its fraction's trailing zeros, and a zero fraction whole
@@ -1132,6 +1168,24 @@ mod tests {
         let mut encoder = TextEncoder::default();
         encode_value(&mut encoder, &values, 0, &arrow_field, &pg_field).unwrap();
         assert_eq!(encoder.encoded_value, "");
+
+        // A list of oids (`array_agg(atttypid)`) is Postgres's oid[], its text
+        // `{23,25}`, as asyncpg's type introspection reads it.
+        let tag = std::collections::HashMap::from([(
+            crate::datatypes::PG_OID_ALIAS_KEY.to_string(),
+            "oid".to_string(),
+        )]);
+        let item = Arc::new(Field::new_list_field(DataType::Int32, true).with_metadata(tag));
+        let offsets = arrow::buffer::OffsetBuffer::<i32>::from_lengths([2]);
+        let values = Arc::new(Int32Array::from(vec![23, 25])) as Arc<dyn Array>;
+        let list: Arc<dyn Array> = Arc::new(ListArray::new(item.clone(), offsets, values, None));
+        let arrow_field = Field::new("types", DataType::List(item), true);
+        let pg_type = crate::datatypes::field_into_pg_type(&Arc::new(arrow_field.clone())).unwrap();
+        assert_eq!(pg_type, Type::OID_ARRAY);
+        let pg_field = FieldInfo::new("types".to_string(), None, None, pg_type, FieldFormat::Text);
+        let mut encoder = TextEncoder::default();
+        encode_value(&mut encoder, &list, 0, &arrow_field, &pg_field).unwrap();
+        assert_eq!(encoder.encoded_value, "{23,25}");
     }
 
     #[test]

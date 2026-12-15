@@ -1,0 +1,127 @@
+//! `array_agg` of a catalog oid column is Postgres's `oid[]` (OID 1028), as
+//! `array_agg(anyelement)` gives the array of its argument's type. DataFusion's
+//! `array_agg` returns a list whose item has none of its argument's metadata
+//! (`pg.oid_alias`), so arrow-pg reported it as `int4[]`. asyncpg's type
+//! introspection reads `array_agg(ia.atttypid ORDER BY ia.attnum)` and has a
+//! built-in codec for `oid[]` alone: given `int4[]` it introspected `int4[]`
+//! with that same query, without end (RecursionError). This analyzer rule
+//! casts such an aggregate's output, in a projection over the Aggregate, to a
+//! list whose item carries `pg.oid_alias = oid`, which arrow-pg reports and
+//! encodes as `oid[]`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, Result};
+use datafusion::logical_expr::expr::{AggregateFunction, Cast};
+use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::optimizer::AnalyzerRule;
+
+use crate::pg_catalog::oid_field::{OID_ALIAS_KEY, kind};
+
+/// The analyzer rule (module docs).
+#[derive(Debug, Default)]
+pub struct OidArrays;
+
+/// The schema positions of `agg`'s outputs that are `array_agg` of an oid or
+/// oid-alias column, an `Int32` list.
+fn oid_arrays(agg: &Aggregate) -> Vec<usize> {
+    let first = agg
+        .schema
+        .fields()
+        .len()
+        .saturating_sub(agg.aggr_expr.len());
+    let input = agg.input.schema();
+    agg.aggr_expr
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let e = match e {
+                Expr::Alias(a) => a.expr.as_ref(),
+                e => e,
+            };
+            let Expr::AggregateFunction(AggregateFunction { func, params }) = e else {
+                return None;
+            };
+            let [arg] = params.args.as_slice() else {
+                return None;
+            };
+            let (_, field) = arg.to_field(input).ok()?;
+            let oid = field.metadata().contains_key(OID_ALIAS_KEY)
+                && field.data_type() == &DataType::Int32;
+            (func.name() == "array_agg" && oid).then_some(first + i)
+        })
+        .collect()
+}
+
+/// A list of oids, its item tagged so.
+fn oid_list() -> DataType {
+    let tag = HashMap::from([(OID_ALIAS_KEY.to_string(), kind::OID.to_string())]);
+    let item = Field::new_list_field(DataType::Int32, true).with_metadata(tag);
+    DataType::List(Arc::new(item))
+}
+
+fn tagged(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Aggregate(agg) = &plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let positions = oid_arrays(agg);
+    if positions.is_empty() {
+        return Ok(Transformed::no(plan));
+    }
+    let schema = Arc::clone(plan.schema());
+    let exprs: Vec<Expr> = schema
+        .iter()
+        .enumerate()
+        .map(|(i, (qualifier, field))| {
+            let column = Expr::Column(Column::from((qualifier, field)));
+            match positions.contains(&i) {
+                true => Expr::Cast(Cast::new(Box::new(column), oid_list()))
+                    .alias_qualified(qualifier.cloned(), field.name()),
+                false => column,
+            }
+        })
+        .collect();
+    let projected = LogicalPlanBuilder::from(plan).project(exprs)?.build()?;
+    Ok(Transformed::yes(projected))
+}
+
+impl AnalyzerRule for OidArrays {
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.transform_up_with_subqueries(tagged).map(|t| t.data)
+    }
+
+    fn name(&self) -> &str {
+        "oid_arrays"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    use crate::pg_catalog::context::EmptyContextProvider;
+    use crate::pg_catalog::setup_pg_catalog;
+
+    use super::*;
+
+    // asyncpg's introspection aggregates pg_attribute.atttypid: the column is
+    // a list of oids, as Postgres's oid[], so arrow-pg reports oid[].
+    #[tokio::test]
+    async fn array_agg_of_an_oid_is_an_oid_list() -> Result<()> {
+        let config = SessionConfig::new().with_default_catalog_and_schema("datafusion", "public");
+        let ctx = SessionContext::new_with_config(config);
+        setup_pg_catalog(&ctx, "datafusion", EmptyContextProvider).expect("pg_catalog");
+        let sql = "SELECT array_agg(a.atttypid ORDER BY a.attnum) AS types \
+                   FROM pg_catalog.pg_attribute a";
+        let df = ctx.sql(sql).await?;
+        let plan = df.into_optimized_plan()?;
+        let pg_type = arrow_pg::datatypes::field_into_pg_type(plan.schema().field(0))
+            .expect("a Postgres type");
+        assert_eq!(pg_type, postgres_types::Type::OID_ARRAY);
+        Ok(())
+    }
+}

@@ -34,6 +34,7 @@ pub mod empty_table;
 pub mod format_type;
 pub mod generate_series_arg_coercion;
 pub mod has_privilege_udf;
+pub mod oid_arrays;
 pub mod oid_field;
 pub mod oid_type_planner;
 pub mod pg_attribute;
@@ -1584,6 +1585,9 @@ where
 
     // psql's `\d` column default and collation subqueries (catalog_subqueries.rs).
     session_context.add_analyzer_rule(catalog_subqueries::rule());
+    // array_agg of a catalog oid is oid[] (oid_arrays.rs), as asyncpg's type
+    // introspection needs.
+    session_context.add_analyzer_rule(Arc::new(oid_arrays::OidArrays));
 
     Ok(())
 }
