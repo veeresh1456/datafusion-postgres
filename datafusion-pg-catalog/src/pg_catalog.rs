@@ -28,6 +28,7 @@ use crate::pg_catalog::empty_table::EmptyTable;
 
 pub mod array_bounds_udf;
 pub mod catalog_info;
+pub mod catalog_subqueries;
 pub mod context;
 pub mod empty_table;
 pub mod format_type;
@@ -49,7 +50,6 @@ pub mod pg_views;
 #[cfg(feature = "pgvector")]
 pub mod pgvector;
 pub mod quote_ident_udf;
-pub mod single_value;
 
 const PG_CATALOG_TABLE_PG_AGGREGATE: &str = "pg_aggregate";
 const PG_CATALOG_TABLE_PG_AM: &str = "pg_am";
@@ -1582,12 +1582,8 @@ where
     // replacing the former CastArrayBoundsForGenerateSeries SQL rewrite.
     generate_series_arg_coercion::CoerceIntArgsToBigInt::widen(session_context);
 
-    // A correlated scalar subquery without an aggregate (psql's `\d` column
-    // default and collation) is planned through `single_value`, as Postgres
-    // answers it (single_value.rs).
-    let single = Arc::new(single_value::single_value_udaf());
-    session_context.register_udaf(single.as_ref().clone());
-    session_context.add_analyzer_rule(Arc::new(single_value::SingleValueSubqueries::new(single)));
+    // psql's `\d` column default and collation subqueries (catalog_subqueries.rs).
+    session_context.add_analyzer_rule(catalog_subqueries::rule());
 
     Ok(())
 }
