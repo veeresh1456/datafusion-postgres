@@ -232,6 +232,37 @@ fn encode_bpchar<T: Encoder>(
     encoder.encode_field(&padded, pg_field)
 }
 
+/// Postgres's `void` value: empty.
+#[derive(Debug)]
+struct Void;
+
+impl ToSql for Void {
+    fn to_sql(
+        &self,
+        _ty: &postgres_types::Type,
+        _out: &mut bytes::BytesMut,
+    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(postgres_types::IsNull::No)
+    }
+
+    fn accepts(ty: &postgres_types::Type) -> bool {
+        ty == &postgres_types::Type::VOID
+    }
+
+    postgres_types::to_sql_checked!();
+}
+
+impl ToSqlText for Void {
+    fn to_sql_text(
+        &self,
+        _ty: &postgres_types::Type,
+        _out: &mut bytes::BytesMut,
+        _options: &pgwire::types::format::FormatOptions,
+    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(postgres_types::IsNull::No)
+    }
+}
+
 fn encode_int2vector_text<T: Encoder>(
     encoder: &mut T,
     arr: &Arc<dyn Array>,
@@ -577,6 +608,11 @@ pub fn encode_value<T: Encoder>(
     // char-specific binary/text encoding.
     if crate::datatypes::is_pg_char_field(arrow_field) {
         return encode_pg_char(encoder, arr, idx, pg_field);
+    }
+
+    // A void value is empty, in text and in binary (void_out, void_send).
+    if pg_field.datatype() == &pgwire::api::Type::VOID {
+        return encoder.encode_field(&Void, pg_field);
     }
 
     // An int2vector's text is its elements space-separated (int2vectorout);
@@ -1036,7 +1072,7 @@ mod tests {
     // pg_index.indkey's text is Postgres's int2vector text, `1 2`, which
     // clients (DBeaver, SQLAlchemy) split on spaces.
     #[test]
-    fn encodes_int2vector_as_space_separated_text() {
+    fn encodes_int2vector_and_void() {
         #[derive(Default)]
         struct TextEncoder {
             encoded_value: String,
@@ -1079,6 +1115,23 @@ mod tests {
         let mut encoder = TextEncoder::default();
         encode_value(&mut encoder, &list, 0, &arrow_field, &pg_field).unwrap();
         assert_eq!(encoder.encoded_value, "1 3");
+
+        // A void function's result (pg_advisory_unlock_all) is Postgres's
+        // void, an empty value, as asyncpg's pool reset reads it.
+        let values: Arc<dyn Array> = Arc::new(StringArray::from(vec![""]));
+        let arrow_field =
+            Field::new("v", DataType::Utf8, true).with_metadata(std::collections::HashMap::from([
+                (
+                    crate::datatypes::PG_TYPE_KEY.to_string(),
+                    "void".to_string(),
+                ),
+            ]));
+        let pg_type = crate::datatypes::field_into_pg_type(&Arc::new(arrow_field.clone())).unwrap();
+        assert_eq!(pg_type, Type::VOID);
+        let pg_field = FieldInfo::new("v".to_string(), None, None, pg_type, FieldFormat::Text);
+        let mut encoder = TextEncoder::default();
+        encode_value(&mut encoder, &values, 0, &arrow_field, &pg_field).unwrap();
+        assert_eq!(encoder.encoded_value, "");
     }
 
     #[test]

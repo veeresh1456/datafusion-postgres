@@ -285,6 +285,17 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         return Ok(Type::INT2_VECTOR);
     }
 
+    // A field tagged `pg.type` = `void` (a function that returns nothing,
+    // such as `pg_advisory_unlock_all()`) is Postgres's void (OID 2278),
+    // whose value is empty.
+    if field
+        .metadata()
+        .get(PG_TYPE_KEY)
+        .is_some_and(|t| t == "void")
+    {
+        return Ok(Type::VOID);
+    }
+
     // A pg.vector-tagged list column is reported as the pgvector `vector` type
     // instead of the physical float4[] array, so RowDescription and result
     // schemas match a real pgvector backend.
