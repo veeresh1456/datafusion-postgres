@@ -30,6 +30,7 @@ use crate::hooks::transactions::TransactionStatementHook;
 use crate::{client, planner};
 use arrow_pg::datatypes::df;
 use arrow_pg::datatypes::{arrow_schema_to_pg_fields, into_pg_type};
+use datafusion_pg_catalog::pg_catalog::oid_arrays::described_schema;
 use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_pg_catalog::sql::rules::SqlStatementRewriteRule;
 
@@ -453,7 +454,9 @@ impl QueryParser for Parser {
     ) -> PgWireResult<Vec<FieldInfo>> {
         if let (_, Some((_, plan))) = stmt {
             if !matches!(plan, LogicalPlan::Ddl(_) | LogicalPlan::Dml(_)) {
-                let schema = plan.schema();
+                // The types Execute sends (an array_agg of an oid is oid[]).
+                let schema =
+                    described_schema(plan).map_err(|e| PgWireError::ApiError(Box::new(e)))?;
                 let fields = arrow_schema_to_pg_fields(
                     schema.as_arrow(),
                     column_format.unwrap_or(&Format::UnifiedText),

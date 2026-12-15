@@ -40,7 +40,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::Result;
 use datafusion::logical_expr::planner::TypePlanner;
-use datafusion::sql::sqlparser::ast::{DataType as SQLDataType, ObjectNamePart};
+use datafusion::sql::sqlparser::ast::{ArrayElemTypeDef, DataType as SQLDataType, ObjectNamePart};
 
 use crate::pg_catalog::oid_field::{self, OID_ALIAS_TYPE_NAMES};
 
@@ -215,6 +215,19 @@ impl TypePlanner for PgOidTypePlanner {
         //    is needed here.
         if let Some(kind) = Self::kind_for(sql_type) {
             return Ok(Some(Self::oid_field(&kind)));
+        }
+        // `oid[]` (asyncpg's `$1::oid[]`) is Postgres's oid[] (1028): a list
+        // of int4 whose item is tagged oid (`oid_arrays.rs`). The tag is in
+        // the list's type, not on the cast's field, so the logical and
+        // physical layers agree.
+        if let SQLDataType::Array(ArrayElemTypeDef::SquareBracket(inner, None)) = sql_type
+            && Self::kind_for(inner).as_deref() == Some(oid_field::kind::OID)
+        {
+            return Ok(Some(Arc::new(Field::new(
+                "",
+                crate::pg_catalog::oid_arrays::oid_list(),
+                true,
+            ))));
         }
         // 2. pg_catalog-qualified builtins (pg_catalog.text, pg_catalog.int2,
         //    ...). sqlparser represents these as `Custom`, which DataFusion

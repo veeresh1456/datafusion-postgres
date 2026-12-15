@@ -850,6 +850,24 @@ where
                     }
                 }
             }
+            // oid[] (asyncpg's `$1::oid[]`), its oids as the Int32 catalog
+            // columns hold them; the plan's cast gives the list its oid item.
+            Type::OID_ARRAY => {
+                let value = portal.parameter::<Vec<Option<OidParam>>>(i, &pg_type)?;
+                deserialized_params.push(match value {
+                    Some(values) => {
+                        let scalar_values: Vec<ScalarValue> = values
+                            .into_iter()
+                            .map(|v| ScalarValue::Int32(v.map(|v| v.0)))
+                            .collect();
+                        ScalarValue::List(ScalarValue::new_list_nullable(
+                            &scalar_values,
+                            &DataType::Int32,
+                        ))
+                    }
+                    None => ScalarValue::new_null_list(DataType::Int32, true, 1),
+                });
+            }
             Type::INT8_ARRAY => {
                 let value = portal.parameter::<Vec<Option<i64>>>(i, &pg_type)?;
                 match value {

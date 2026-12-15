@@ -10,14 +10,16 @@
 //! encodes as `oid[]`. It runs before type coercion, which then gives a CASE's
 //! or UNION's other branches the same list type (arrow's zip and interleave
 //! refuse lists whose items differ) and recomputes the schemas above.
+//! Describe reports a prepared statement's types from its plan at Parse, before
+//! any analyzer rule, so `described_schema` gives it the same oid[].
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, Result};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchemaRef, Result};
 use datafusion::logical_expr::expr::{AggregateFunction, Cast};
 use datafusion::logical_expr::{Aggregate, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
 use datafusion::optimizer::AnalyzerRule;
@@ -60,7 +62,7 @@ fn oid_arrays(agg: &Aggregate) -> Vec<usize> {
 }
 
 /// A list of oids, its item tagged so.
-fn oid_list() -> DataType {
+pub(crate) fn oid_list() -> DataType {
     let tag = HashMap::from([(OID_ALIAS_KEY.to_string(), kind::OID.to_string())]);
     let item = Field::new_list_field(DataType::Int32, true).with_metadata(tag);
     DataType::List(Arc::new(item))
@@ -89,6 +91,29 @@ fn tagged(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         .collect();
     let projected = LogicalPlanBuilder::from(plan).project(exprs)?.build()?;
     Ok(Transformed::yes(projected))
+}
+
+/// The schema Describe reports for `plan`, a statement planned at Parse and not
+/// yet analyzed: its own, with each `array_agg` of a catalog oid an oid[] as
+/// the analyzer makes it at Execute. asyncpg reads the result types from
+/// Describe and introspects any it has no codec for.
+pub fn described_schema(plan: &LogicalPlan) -> Result<DFSchemaRef> {
+    let mut found = false;
+    plan.apply_with_subqueries(|p| {
+        found = matches!(p, LogicalPlan::Aggregate(agg) if !oid_arrays(agg).is_empty());
+        Ok(match found {
+            true => TreeNodeRecursion::Stop,
+            false => TreeNodeRecursion::Continue,
+        })
+    })?;
+    if !found {
+        return Ok(Arc::clone(plan.schema()));
+    }
+    let tagged = plan.clone().transform_up_with_subqueries(tagged)?.data;
+    let described = tagged
+        .transform_up_with_subqueries(|p| p.recompute_schema().map(Transformed::yes))?
+        .data;
+    Ok(Arc::clone(described.schema()))
 }
 
 impl AnalyzerRule for OidArrays {

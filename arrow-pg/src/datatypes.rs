@@ -52,6 +52,8 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
         | DataType::LargeList(field)
         | DataType::ListView(field)
         | DataType::LargeListView(field) => match field.data_type() {
+            // A list of oids (`is_oid_list`) is Postgres's oid[], not int4[].
+            DataType::Int32 if is_oid_list(arrow_type) => Type::OID_ARRAY,
             // Align with PostgreSQL: an array literal without type
             // information such as `ARRAY[NULL]` has a `Null` element type and
             // is reported as `text[]` by postgres.
@@ -290,12 +292,6 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
 
     if is_int2vector_field(field) {
         return Ok(Type::INT2_VECTOR);
-    }
-
-    // A list of Int32 whose item is tagged `pg.oid_alias = oid` (`array_agg`
-    // of a catalog oid) is Postgres's oid[] (OID 1028), not int4[].
-    if is_oid_list(field.data_type()) {
-        return Ok(Type::OID_ARRAY);
     }
 
     // A field tagged `pg.type` = `void` (a function that returns nothing,
