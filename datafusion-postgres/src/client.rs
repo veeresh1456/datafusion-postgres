@@ -9,8 +9,9 @@ const METADATA_TIMEZONE: &str = "timezone";
 /// Run `query` against `session_context`, honoring the client's
 /// `statement_timeout` (mapping expiry to the `57014` query-canceled error).
 ///
-/// Shared by the default simple-query path and by query hooks that execute a
-/// rewritten statement themselves (e.g. the pgvector `INSERT` hook).
+/// Used by query hooks that execute a rewritten statement themselves (e.g. the
+/// pgvector `INSERT` hook).
+#[cfg(feature = "pgvector")]
 pub(crate) async fn execute_statement<C>(
     client: &C,
     session_context: &SessionContext,
@@ -19,17 +20,43 @@ pub(crate) async fn execute_statement<C>(
 where
     C: ClientInfo + ?Sized,
 {
+    timed(client, session_context.sql(query)).await
+}
+
+/// Plan and run the parsed `statement` from its syntax tree, as the extended
+/// protocol's Parse does, honoring `statement_timeout`. Printed and parsed
+/// again, a statement can lose what the rewrite rules gave it: a lambda prints
+/// as `x -> e`, which the PostgreSQL dialect reads as the JSON arrow.
+pub(crate) async fn execute_parsed<C>(
+    client: &C,
+    session_context: &SessionContext,
+    statement: datafusion::sql::sqlparser::ast::Statement,
+) -> PgWireResult<DataFrame>
+where
+    C: ClientInfo + ?Sized,
+{
+    let statement = datafusion::sql::parser::Statement::Statement(Box::new(statement));
+    timed(client, async {
+        let plan = session_context.state().statement_to_plan(statement).await?;
+        session_context.execute_logical_plan(plan).await
+    })
+    .await
+}
+
+async fn timed<C, F>(client: &C, run: F) -> PgWireResult<DataFrame>
+where
+    C: ClientInfo + ?Sized,
+    F: std::future::Future<Output = datafusion::error::Result<DataFrame>>,
+{
     let result = match get_statement_timeout(client) {
-        Some(duration) => tokio::time::timeout(duration, session_context.sql(query))
-            .await
-            .map_err(|_| {
-                PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
-                    "ERROR".to_string(),
-                    "57014".to_string(), // query_canceled error code
-                    "canceling statement due to statement timeout".to_string(),
-                )))
-            })?,
-        None => session_context.sql(query).await,
+        Some(duration) => tokio::time::timeout(duration, run).await.map_err(|_| {
+            PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
+                "ERROR".to_string(),
+                "57014".to_string(), // query_canceled error code
+                "canceling statement due to statement timeout".to_string(),
+            )))
+        })?,
+        None => run.await,
     };
 
     result.map_err(|e| PgWireError::ApiError(Box::new(e)))

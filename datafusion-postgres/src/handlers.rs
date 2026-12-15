@@ -31,6 +31,7 @@ use crate::{client, planner};
 use arrow_pg::datatypes::df;
 use arrow_pg::datatypes::{arrow_schema_to_pg_fields, into_pg_type};
 use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
+use datafusion_pg_catalog::sql::rules::SqlStatementRewriteRule;
 
 /// Simple startup handler that does no authentication
 pub struct SimpleStartupHandler {
@@ -119,9 +120,22 @@ impl DfSessionService {
         session_context: Arc<SessionContext>,
         query_hooks: Vec<Arc<dyn QueryHook>>,
     ) -> DfSessionService {
+        Self::new_with_rules(session_context, query_hooks, Vec::new())
+    }
+
+    /// With `rewrite_rules` run after the built-in ones on every statement
+    /// either protocol parses.
+    pub fn new_with_rules(
+        session_context: Arc<SessionContext>,
+        query_hooks: Vec<Arc<dyn QueryHook>>,
+        rewrite_rules: Vec<Arc<dyn SqlStatementRewriteRule>>,
+    ) -> DfSessionService {
+        let sql_parser = rewrite_rules
+            .into_iter()
+            .fold(PostgresCompatibilityParser::new(), |p, r| p.with_rule(r));
         let parser = Arc::new(Parser {
             session_context: session_context.clone(),
-            sql_parser: PostgresCompatibilityParser::new(),
+            sql_parser,
             query_hooks: query_hooks.clone(),
         });
         DfSessionService {
@@ -185,10 +199,10 @@ impl SimpleQueryHandler for DfSessionService {
                 }
             }
 
-            let query = statement.to_string();
-            let df = client::execute_statement(client, &self.session_context, &query).await?;
+            let insert = matches!(statement, sqlparser::ast::Statement::Insert(_));
+            let df = client::execute_parsed(client, &self.session_context, statement).await?;
 
-            if matches!(statement, sqlparser::ast::Statement::Insert(_)) {
+            if insert {
                 let resp = map_rows_affected_for_insert(&df).await?;
                 results.push(resp);
             } else {

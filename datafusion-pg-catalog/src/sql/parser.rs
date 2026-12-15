@@ -323,8 +323,8 @@ impl PostgresCompatibilityParser {
             Arc::new(StripCollate),
             Arc::new(RewritePgCatalogOperator),
             // Resolve forward oid-alias casts (`'x'::regclass`, ...) to oid
-            // values BEFORE RemoveSubqueryFromProjection runs, so the
-            // emitted scalar subqueries it produces get its LIMIT 1 stamp.
+            // values BEFORE RemoveSubqueryFromProjection runs, which sees
+            // the scalar subqueries it emits as uncorrelated and keeps them.
             Arc::new(RewriteRegCastToSubquery::new()),
             Arc::new(RemoveSubqueryFromProjection),
             Arc::new(FixVersionColumnName),
@@ -334,6 +334,12 @@ impl PostgresCompatibilityParser {
             blacklist: mapping,
             rewrite_rules,
         }
+    }
+
+    /// With `rule` run after the built-in rules.
+    pub fn with_rule(mut self, rule: Arc<dyn SqlStatementRewriteRule>) -> Self {
+        self.rewrite_rules.push(rule);
+        self
     }
 
     /// return tokens with replacements applied
