@@ -1586,8 +1586,19 @@ where
     // psql's `\d` column default and collation subqueries (catalog_subqueries.rs).
     session_context.add_analyzer_rule(catalog_subqueries::rule());
     // array_agg of a catalog oid is oid[] (oid_arrays.rs), as asyncpg's type
-    // introspection needs.
-    session_context.add_analyzer_rule(Arc::new(oid_arrays::OidArrays));
+    // introspection needs. It runs first, so type coercion gives the other
+    // branches of a CASE or UNION the same list type and recomputes every
+    // schema above it.
+    {
+        use datafusion::execution::session_state::SessionStateBuilder;
+        let state = session_context.state_ref();
+        let existing = state.read().clone();
+        let mut builder = SessionStateBuilder::new_from_existing(existing);
+        if let Some(analyzer) = builder.analyzer() {
+            analyzer.rules.insert(0, Arc::new(oid_arrays::OidArrays));
+        }
+        *state.write() = builder.build();
+    }
 
     Ok(())
 }

@@ -7,7 +7,9 @@
 //! with that same query, without end (RecursionError). This analyzer rule
 //! casts such an aggregate's output, in a projection over the Aggregate, to a
 //! list whose item carries `pg.oid_alias = oid`, which arrow-pg reports and
-//! encodes as `oid[]`.
+//! encodes as `oid[]`. It runs before type coercion, which then gives a CASE's
+//! or UNION's other branches the same list type (arrow's zip and interleave
+//! refuse lists whose items differ) and recomputes the schemas above.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -108,20 +110,26 @@ mod tests {
 
     use super::*;
 
-    // asyncpg's introspection aggregates pg_attribute.atttypid: the column is
-    // a list of oids, as Postgres's oid[], so arrow-pg reports oid[].
+    // asyncpg's introspection aggregates pg_attribute.atttypid under a CASE
+    // whose ELSE is NULL: the column is Postgres's oid[], and the plan runs
+    // (the CASE's branches and the schemas above agree on the list type).
     #[tokio::test]
     async fn array_agg_of_an_oid_is_an_oid_list() -> Result<()> {
         let config = SessionConfig::new().with_default_catalog_and_schema("datafusion", "public");
         let ctx = SessionContext::new_with_config(config);
         setup_pg_catalog(&ctx, "datafusion", EmptyContextProvider).expect("pg_catalog");
-        let sql = "SELECT array_agg(a.atttypid ORDER BY a.attnum) AS types \
-                   FROM pg_catalog.pg_attribute a";
+        let sql = "SELECT DISTINCT (CASE WHEN t.typtype = 'c' THEN \
+                   (SELECT array_agg(ia.atttypid ORDER BY ia.attnum) FROM pg_catalog.pg_attribute ia \
+                   WHERE ia.attrelid = t.typrelid) ELSE NULL END) AS types \
+                   FROM pg_catalog.pg_type t WHERE t.oid IN (23, 1007)";
         let df = ctx.sql(sql).await?;
-        let plan = df.into_optimized_plan()?;
+        let plan = df.clone().into_optimized_plan()?;
         let pg_type = arrow_pg::datatypes::field_into_pg_type(plan.schema().field(0))
             .expect("a Postgres type");
         assert_eq!(pg_type, postgres_types::Type::OID_ARRAY);
+        let batches = df.collect().await?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 1);
         Ok(())
     }
 }
