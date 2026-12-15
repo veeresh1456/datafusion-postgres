@@ -171,6 +171,29 @@ pub const PG_VECTOR_TYPE_OID: u32 = 16385;
 /// pick the right encoding per result format.
 pub const PG_CHAR_KEY: &str = "pg.char";
 
+/// Field metadata key carrying a UTF-8 Arrow field's declared Postgres string
+/// type: `varchar`, `varchar(n)`, `bpchar` or `bpchar(n)`. Such a field is
+/// reported as `varchar` (OID 1043) or `bpchar` (OID 1042) with the typmod
+/// `n + 4` (-1 without `n`), and a `bpchar(n)` value is padded with spaces to
+/// `n` characters on output, as Postgres stores it.
+pub const PG_TYPE_KEY: &str = "pg.type";
+
+/// The declared string type in a field's [`PG_TYPE_KEY`] metadata, with its
+/// typmod; `None` for any other value.
+fn pg_string_type(field: &Field) -> Option<(Type, i32)> {
+    let declared = field.metadata().get(PG_TYPE_KEY)?;
+    let (name, n) = match declared.split_once('(') {
+        Some((name, rest)) => (name, Some(rest.strip_suffix(')')?.parse::<i32>().ok()?)),
+        None => (declared.as_str(), None),
+    };
+    let pg_type = match name {
+        "varchar" => Type::VARCHAR,
+        "bpchar" => Type::BPCHAR,
+        _ => return None,
+    };
+    Some((pg_type, n.map_or(-1, |n| n.saturating_add(4))))
+}
+
 /// Map an oid-alias kind name ([`PG_OID_ALIAS_KEY`] value) to its Postgres
 /// [`Type`], e.g. `"oid"` -> OID 26, `"regtype"` -> OID 2206.
 ///
@@ -243,6 +266,10 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         return Ok(Type::CHAR);
     }
 
+    if let Some((pg_type, _)) = pg_string_type(field) {
+        return Ok(pg_type);
+    }
+
     // A pg.vector-tagged list column is reported as the pgvector `vector` type
     // instead of the physical float4[] array, so RowDescription and result
     // schemas match a real pgvector backend.
@@ -300,7 +327,9 @@ pub fn arrow_schema_to_pg_fields(
             let pg_type = field_into_pg_type(f)?;
             let col_format = format.format_for(idx);
 
-            let mut field_info = FieldInfo::new(f.name().into(), None, None, pg_type, col_format);
+            let typmod = pg_string_type(f).map_or(-1, |(_, typmod)| typmod);
+            let mut field_info = FieldInfo::new(f.name().into(), None, None, pg_type, col_format)
+                .with_type_modifier(typmod);
             if let Some(data_format_options) = &data_format_options {
                 field_info = field_info.with_format_options(data_format_options.clone());
             }

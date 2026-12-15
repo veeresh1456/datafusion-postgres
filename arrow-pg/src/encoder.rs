@@ -211,6 +211,27 @@ fn encode_pg_char<T: Encoder>(
     }
 }
 
+fn encode_bpchar<T: Encoder>(
+    encoder: &mut T,
+    arr: &Arc<dyn Array>,
+    idx: usize,
+    pg_field: &FieldInfo,
+) -> PgWireResult<()> {
+    let text = match arr.data_type() {
+        DataType::Utf8 => get_utf8_value(arr, idx),
+        DataType::Utf8View => get_utf8_view_value(arr, idx),
+        DataType::LargeUtf8 => get_large_utf8_value(arr, idx),
+        _ => {
+            return Err(PgWireError::ApiError(ToSqlError::from(
+                "bpchar column must be UTF-8",
+            )));
+        }
+    };
+    let width = usize::try_from(pg_field.type_modifier() - 4).unwrap_or(0);
+    let padded = text.map(|t| format!("{t:<width$}"));
+    encoder.encode_field(&padded, pg_field)
+}
+
 /// A pgvector `vector` value that pgwire serializes in the format the client
 /// requested: binary (pgvector layout, big-endian `int16` dimension followed by
 /// big-endian IEEE float32s) or text (`[1,2,3]`).
@@ -477,6 +498,12 @@ pub fn encode_value<T: Encoder>(
     // char-specific binary/text encoding.
     if crate::datatypes::is_pg_char_field(arrow_field) {
         return encode_pg_char(encoder, arr, idx, pg_field);
+    }
+
+    // A `bpchar(n)` value is padded with spaces to n characters (Postgres
+    // stores it padded); the typmod is n + 4.
+    if pg_field.datatype() == &pgwire::api::Type::BPCHAR && pg_field.type_modifier() > 4 {
+        return encode_bpchar(encoder, arr, idx, pg_field);
     }
 
     // Postgres `oid` columns are `u32` on the wire but stored as Arrow Int32.

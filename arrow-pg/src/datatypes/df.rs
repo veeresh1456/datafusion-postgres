@@ -605,7 +605,7 @@ where
                     }
                 }
             }
-            Type::TEXT | Type::VARCHAR => {
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
                 let value = portal.parameter::<String>(i, &pg_type)?;
                 match inferenced_type {
                     Some(DataType::LargeUtf8) => {
