@@ -194,6 +194,17 @@ fn pg_string_type(field: &Field) -> Option<(Type, i32)> {
     Some((pg_type, n.map_or(-1, |n| n.saturating_add(4))))
 }
 
+/// A list of int2 tagged [`PG_TYPE_KEY`] = `int2vector` (`pg_index.indkey`):
+/// reported as Postgres's int2vector (OID 22), whose text is its elements
+/// space-separated (`1 2`) and whose binary is an int2 array's.
+pub fn is_int2vector_field(field: &Field) -> bool {
+    field
+        .metadata()
+        .get(PG_TYPE_KEY)
+        .is_some_and(|t| t == "int2vector")
+        && matches!(field.data_type(), DataType::List(item) if item.data_type() == &DataType::Int16)
+}
+
 /// Map an oid-alias kind name ([`PG_OID_ALIAS_KEY`] value) to its Postgres
 /// [`Type`], e.g. `"oid"` -> OID 26, `"regtype"` -> OID 2206.
 ///
@@ -268,6 +279,10 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
 
     if let Some((pg_type, _)) = pg_string_type(field) {
         return Ok(pg_type);
+    }
+
+    if is_int2vector_field(field) {
+        return Ok(Type::INT2_VECTOR);
     }
 
     // A pg.vector-tagged list column is reported as the pgvector `vector` type

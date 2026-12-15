@@ -232,6 +232,33 @@ fn encode_bpchar<T: Encoder>(
     encoder.encode_field(&padded, pg_field)
 }
 
+fn encode_int2vector_text<T: Encoder>(
+    encoder: &mut T,
+    arr: &Arc<dyn Array>,
+    idx: usize,
+    pg_field: &FieldInfo,
+) -> PgWireResult<()> {
+    let Some(lists) = arr.as_any().downcast_ref::<ListArray>() else {
+        return Err(PgWireError::ApiError(ToSqlError::from(
+            "int2vector column must be a list",
+        )));
+    };
+    if lists.is_null(idx) {
+        return encoder.encode_field(&None::<String>, pg_field);
+    }
+    let items = lists.value(idx);
+    let Some(items) = items.as_any().downcast_ref::<Int16Array>() else {
+        return Err(PgWireError::ApiError(ToSqlError::from(
+            "int2vector column must hold int2",
+        )));
+    };
+    let text: Vec<String> = items
+        .iter()
+        .map(|v| v.map_or_else(|| "NULL".to_string(), |v| v.to_string()))
+        .collect();
+    encoder.encode_field(&Some(text.join(" ")), pg_field)
+}
+
 /// A timestamp, time or interval whose text drops its fraction's trailing zeros, and a zero fraction whole
 /// (`13:45:30`, `00:00:01.5`), as Postgres prints them; binary is unchanged.
 #[derive(Debug)]
@@ -550,6 +577,14 @@ pub fn encode_value<T: Encoder>(
     // char-specific binary/text encoding.
     if crate::datatypes::is_pg_char_field(arrow_field) {
         return encode_pg_char(encoder, arr, idx, pg_field);
+    }
+
+    // An int2vector's text is its elements space-separated (int2vectorout);
+    // its binary is an int2 array's, as below.
+    if pg_field.datatype() == &pgwire::api::Type::INT2_VECTOR
+        && pg_field.format() == FieldFormat::Text
+    {
+        return encode_int2vector_text(encoder, arr, idx, pg_field);
     }
 
     // A `bpchar(n)` value is padded with spaces to n characters (Postgres
@@ -996,6 +1031,54 @@ mod tests {
         let result = encode_value(&mut encoder, &list_arr, 0, &arrow_field, &pg_field);
         assert!(result.is_ok());
         assert_eq!(encoder.encoded_value, "{NULL}");
+    }
+
+    // pg_index.indkey's text is Postgres's int2vector text, `1 2`, which
+    // clients (DBeaver, SQLAlchemy) split on spaces.
+    #[test]
+    fn encodes_int2vector_as_space_separated_text() {
+        #[derive(Default)]
+        struct TextEncoder {
+            encoded_value: String,
+        }
+
+        impl Encoder for TextEncoder {
+            type Item = String;
+
+            fn encode_field<T>(&mut self, value: &T, pg_field: &FieldInfo) -> PgWireResult<()>
+            where
+                T: ToSql + ToSqlText + Sized,
+            {
+                let mut bytes = BytesMut::new();
+                value
+                    .to_sql_text(pg_field.datatype(), &mut bytes, &FormatOptions::default())
+                    .unwrap();
+                self.encoded_value = String::from_utf8(bytes.to_vec()).unwrap();
+                Ok(())
+            }
+
+            fn take_row(&mut self) -> Self::Item {
+                std::mem::take(&mut self.encoded_value)
+            }
+        }
+
+        let item = Arc::new(Field::new_list_field(DataType::Int16, true));
+        let offsets = arrow::buffer::OffsetBuffer::<i32>::from_lengths([2]);
+        let values = Arc::new(Int16Array::from(vec![1_i16, 3])) as Arc<dyn Array>;
+        let list: Arc<dyn Array> = Arc::new(ListArray::new(item.clone(), offsets, values, None));
+        let arrow_field = Field::new("indkey", DataType::List(item), true).with_metadata(
+            std::collections::HashMap::from([(
+                crate::datatypes::PG_TYPE_KEY.to_string(),
+                "int2vector".to_string(),
+            )]),
+        );
+        let pg_type = crate::datatypes::field_into_pg_type(&Arc::new(arrow_field.clone())).unwrap();
+        assert_eq!(pg_type, Type::INT2_VECTOR);
+        let pg_field = FieldInfo::new("indkey".to_string(), None, None, pg_type, FieldFormat::Text);
+
+        let mut encoder = TextEncoder::default();
+        encode_value(&mut encoder, &list, 0, &arrow_field, &pg_field).unwrap();
+        assert_eq!(encoder.encoded_value, "1 3");
     }
 
     #[test]
