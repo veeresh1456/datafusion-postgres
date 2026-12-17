@@ -4,15 +4,18 @@
 //! DataFusion types a SQL literal of more than 38 digits, so the column's cast
 //! rounds it once (Python's `Decimal(0.1)` has 55 digits). A value past 76
 //! digits or a scale past 76 fails with 22003 rather than being rounded twice;
-//! fraction zeros past the last nonzero digit don't count.
+//! fraction zeros past the last nonzero digit don't count. A result numeric
+//! (`NumericOut`) is written from its unscaled integer and scale, as
+//! numeric_out and numeric_send write it, at any scale a Decimal128 has.
 
 use std::error::Error;
 use std::fmt;
 use std::num::IntErrorKind;
 
-use pgwire::types::FromSqlText;
+use bytes::{BufMut, BytesMut};
 use pgwire::types::format::FormatOptions;
-use postgres_types::{FromSql, Type};
+use pgwire::types::{FromSqlText, ToSqlText};
+use postgres_types::{FromSql, IsNull, ToSql, Type};
 
 /// The digits a Decimal256 holds.
 pub const MAX_DIGITS: usize = 76;
@@ -232,10 +235,102 @@ impl<'a> FromSqlText<'a> for NumericParam {
     }
 }
 
+/// A numeric to send: a Decimal128's (or a u64's) unscaled value and scale,
+/// written as PostgreSQL's numeric_out (every scale digit, no exponent) and
+/// numeric_send (base-10000 digits) write it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NumericOut {
+    pub mantissa: i128,
+    pub scale: i8,
+}
+
+impl NumericOut {
+    /// Its integer digits ("0" when none) and its `scale` fraction digits.
+    fn parts(&self) -> (String, String) {
+        let digits = self.mantissa.unsigned_abs().to_string();
+        // A negative scale (arrow allows one) multiplies by a power of ten.
+        let Ok(scale) = usize::try_from(self.scale) else {
+            let zeros = usize::from(self.scale.unsigned_abs());
+            return match self.mantissa {
+                0 => ("0".to_owned(), String::new()),
+                _ => (digits + &"0".repeat(zeros), String::new()),
+            };
+        };
+        match digits.len().checked_sub(scale) {
+            Some(0) | None => ("0".to_owned(), "0".repeat(scale - digits.len()) + &digits),
+            Some(split) => (digits[..split].to_owned(), digits[split..].to_owned()),
+        }
+    }
+}
+
+impl ToSqlText for NumericOut {
+    fn to_sql_text(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+        _options: &FormatOptions,
+    ) -> Result<IsNull, BoxError> {
+        if !matches!(*ty, Type::NUMERIC | Type::NUMERIC_ARRAY) {
+            return Err(Box::new(postgres_types::WrongType::new::<NumericOut>(
+                ty.clone(),
+            )));
+        }
+        let (int, frac) = self.parts();
+        if self.mantissa < 0 {
+            out.put_u8(b'-');
+        }
+        out.put_slice(int.as_bytes());
+        if !frac.is_empty() {
+            out.put_u8(b'.');
+            out.put_slice(frac.as_bytes());
+        }
+        Ok(IsNull::No)
+    }
+}
+
+impl ToSql for NumericOut {
+    /// numeric_send's form: the count of base-10000 digits, the weight of the
+    /// first, the sign, the scale, then the digits, without leading or
+    /// trailing zero digits (a zero has none, weight 0).
+    fn to_sql(&self, _ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+        let (int, frac) = self.parts();
+        let int = int.trim_start_matches('0');
+        let lead = (4 - int.len() % 4) % 4;
+        let trail = (4 - frac.len() % 4) % 4;
+        let digits = format!("{}{int}{frac}{}", "0".repeat(lead), "0".repeat(trail));
+        let mut groups: Vec<u16> = digits
+            .as_bytes()
+            .chunks(4)
+            .map(|c| c.iter().fold(0, |n, d| n * 10 + u16::from(d - b'0')))
+            .collect();
+        let mut weight = i16::try_from((lead + int.len()) / 4)? - 1;
+        while groups.first() == Some(&0) {
+            groups.remove(0);
+            weight -= 1;
+        }
+        while groups.last() == Some(&0) {
+            groups.pop();
+        }
+        if groups.is_empty() {
+            weight = 0;
+        }
+        out.put_i16(i16::try_from(groups.len())?);
+        out.put_i16(weight);
+        out.put_u16(if self.mantissa < 0 { 0x4000 } else { 0 });
+        out.put_u16(u16::try_from(frac.len())?);
+        groups.iter().for_each(|g| out.put_u16(*g));
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+
+    postgres_types::to_sql_checked!();
+}
+
 #[cfg(test)]
 mod tests {
-    use bytes::{BufMut, BytesMut};
-
     use super::*;
 
     fn binary(groups: &[u16], weight: i16, negative: bool, scale: u16) -> Vec<u8> {
@@ -246,6 +341,62 @@ mod tests {
         out.put_u16(scale);
         groups.iter().for_each(|g| out.put_u16(*g));
         out.to_vec()
+    }
+
+    fn out_text(mantissa: i128, scale: i8) -> String {
+        let mut out = BytesMut::new();
+        let n = NumericOut { mantissa, scale };
+        n.to_sql_text(&Type::NUMERIC, &mut out, &FormatOptions::default())
+            .unwrap();
+        String::from_utf8(out.to_vec()).unwrap()
+    }
+
+    /// The binary form read back through numeric_recv's decoding (`from_sql`),
+    /// and its header words.
+    fn out_binary(mantissa: i128, scale: i8) -> (Vec<u16>, NumericParam) {
+        let mut out = BytesMut::new();
+        NumericOut { mantissa, scale }
+            .to_sql(&Type::NUMERIC, &mut out)
+            .unwrap();
+        let words = out
+            .chunks(2)
+            .map(|w| u16::from_be_bytes([w[0], w[1]]))
+            .collect();
+        (words, NumericParam::from_sql(&Type::NUMERIC, &out).unwrap())
+    }
+
+    /// A result numeric is written as numeric_out and numeric_send write it,
+    /// at scales past rust_decimal's 28 too.
+    #[test]
+    fn numerics_are_written_exactly() {
+        let max = 10i128.pow(38) - 1;
+        let cases: [(i128, i8, &str); 9] = [
+            (0, 0, "0"),
+            (42, 0, "42"),
+            (-42, 0, "-42"),
+            (0, 2, "0.00"),
+            (1, 30, "0.000000000000000000000000000001"),
+            (
+                -123456789012345678901234567891,
+                30,
+                "-0.123456789012345678901234567891",
+            ),
+            (1, 38, "0.00000000000000000000000000000000000001"),
+            (max, 0, "99999999999999999999999999999999999999"),
+            (-max, 38, "-0.99999999999999999999999999999999999999"),
+        ];
+        for (m, s, want) in cases {
+            assert_eq!(out_text(m, s), want);
+            let (_, read) = out_binary(m, s);
+            assert_eq!(read.digits, m.unsigned_abs().to_string(), "{want}");
+            assert_eq!((read.scale, read.negative), (s as u8, m < 0), "{want}");
+        }
+        assert_eq!(out_text(12, -2), "1200");
+        // 12.30: one group 12, one 3000, weight 0, scale 2; zero: no digits
+        assert_eq!(out_binary(1230, 2).0, vec![2, 0, 0, 2, 12, 3000]);
+        assert_eq!(out_binary(0, 2).0, vec![0, 0, 0, 2]);
+        // 0.0001: weight -1, one group 1
+        assert_eq!(out_binary(1, 4).0, vec![1, 0xFFFF, 0, 4, 1]);
     }
 
     fn text(s: &str) -> Result<NumericParam, BoxError> {

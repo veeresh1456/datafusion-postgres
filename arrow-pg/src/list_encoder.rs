@@ -45,10 +45,10 @@ use chrono::{DateTime, TimeZone, Utc};
 use pg_interval::Interval as PgInterval;
 use pgwire::api::results::FieldInfo;
 use pgwire::error::{PgWireError, PgWireResult};
-use rust_decimal::Decimal;
 
 use crate::encoder::Encoder;
 use crate::error::ToSqlError;
+use crate::numeric::NumericOut;
 use crate::struct_encoder::encode_structs;
 
 fn get_bool_list_value(arr: &Arc<dyn Array>) -> Vec<Option<bool>> {
@@ -93,8 +93,11 @@ get_primitive_list_value!(get_u16_list_value, UInt16Type, i32, |val: u16| {
 get_primitive_list_value!(get_u32_list_value, UInt32Type, i64, |val: u32| {
     val as i64
 });
-get_primitive_list_value!(get_u64_list_value, UInt64Type, Decimal, |val: u64| {
-    Decimal::from(val)
+get_primitive_list_value!(get_u64_list_value, UInt64Type, NumericOut, |val: u64| {
+    NumericOut {
+        mantissa: i128::from(val),
+        scale: 0,
+    }
 });
 get_primitive_list_value!(get_f32_list_value, Float32Type, f32);
 get_primitive_list_value!(get_f64_list_value, Float64Type, f64);
@@ -174,7 +177,12 @@ pub fn encode_list<T: Encoder>(
                 .downcast_ref::<Decimal128Array>()
                 .unwrap()
                 .iter()
-                .map(|ov| ov.map(|v| Decimal::from_i128_with_scale(v, *s as u32)))
+                .map(|ov| {
+                    ov.map(|v| NumericOut {
+                        mantissa: v,
+                        scale: *s,
+                    })
+                })
                 .collect();
             encoder.encode_field(&value, pg_field)
         }

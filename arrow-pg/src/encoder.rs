@@ -12,18 +12,18 @@ use chrono::{NaiveDate, NaiveDateTime};
 use datafusion::arrow::{array::*, datatypes::*};
 use pg_interval::Interval as PgInterval;
 use pgwire::api::results::{CopyEncoder, DataRowEncoder, FieldFormat, FieldInfo};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::copy::CopyData;
 use pgwire::messages::data::DataRow;
 use pgwire::types::ToSqlText;
 use postgres_types::ToSql;
-use rust_decimal::Decimal;
 use timezone::Tz;
 
 use crate::error::ToSqlError;
 #[cfg(feature = "postgis")]
 use crate::geo_encoder::encode_geo;
 use crate::list_encoder::encode_list;
+use crate::numeric::NumericOut;
 use crate::struct_encoder::encode_struct;
 
 pub trait Encoder {
@@ -102,8 +102,11 @@ get_primitive_value!(get_u16_value, UInt16Type, u16);
 get_primitive_value!(get_u32_value, UInt32Type, u32);
 get_primitive_value!(get_u64_value, UInt64Type, u64);
 
-fn get_u64_as_decimal_value(arr: &Arc<dyn Array>, idx: usize) -> Option<Decimal> {
-    get_u64_value(arr, idx).map(Decimal::from)
+fn get_u64_as_decimal_value(arr: &Arc<dyn Array>, idx: usize) -> Option<NumericOut> {
+    get_u64_value(arr, idx).map(|v| NumericOut {
+        mantissa: i128::from(v),
+        scale: 0,
+    })
 }
 get_primitive_value!(get_f32_value, Float32Type, f32);
 get_primitive_value!(get_f64_value, Float64Type, f64);
@@ -562,42 +565,17 @@ fn get_time64_nanosecond_value(arr: &Arc<dyn Array>, idx: usize) -> Option<Naive
         .value_as_time(idx)
 }
 
-fn get_numeric_128_value(
-    arr: &Arc<dyn Array>,
-    idx: usize,
-    scale: u32,
-) -> PgWireResult<Option<Decimal>> {
+/// Row `idx` of a Decimal128 array as numeric_out and numeric_send write it,
+/// at any scale (rust_decimal held 28).
+fn get_numeric_128_value(arr: &Arc<dyn Array>, idx: usize, scale: i8) -> Option<NumericOut> {
     if arr.is_null(idx) {
-        return Ok(None);
+        return None;
     }
-
     let array = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
-    let value = array.value(idx);
-    Decimal::try_from_i128_with_scale(value, scale)
-        .map_err(|e| {
-            let error_code = match e {
-                rust_decimal::Error::ExceedsMaximumPossibleValue => {
-                    "22003" // numeric_value_out_of_range
-                }
-                rust_decimal::Error::LessThanMinimumPossibleValue => {
-                    "22003" // numeric_value_out_of_range
-                }
-                rust_decimal::Error::ScaleExceedsMaximumPrecision(scale) => {
-                    return PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".to_string(),
-                        "22003".to_string(),
-                        format!("Scale {scale} exceeds maximum precision for numeric type"),
-                    )));
-                }
-                _ => "22003", // generic numeric_value_out_of_range
-            };
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_string(),
-                error_code.to_string(),
-                format!("Numeric value conversion failed: {e}"),
-            )))
-        })
-        .map(Some)
+    Some(NumericOut {
+        mantissa: array.value(idx),
+        scale,
+    })
 }
 
 pub fn encode_value<T: Encoder>(
@@ -703,7 +681,7 @@ pub fn encode_value<T: Encoder>(
         DataType::Float32 => encoder.encode_field(&get_f32_value(arr, idx), pg_field)?,
         DataType::Float64 => encoder.encode_field(&get_f64_value(arr, idx), pg_field)?,
         DataType::Decimal128(_, s) => {
-            encoder.encode_field(&get_numeric_128_value(arr, idx, *s as u32)?, pg_field)?
+            encoder.encode_field(&get_numeric_128_value(arr, idx, *s), pg_field)?
         }
         DataType::Utf8 => encoder.encode_field(&get_utf8_value(arr, idx), pg_field)?,
         DataType::Utf8View => encoder.encode_field(&get_utf8_view_value(arr, idx), pg_field)?,
