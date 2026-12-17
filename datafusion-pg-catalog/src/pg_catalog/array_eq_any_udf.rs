@@ -1,0 +1,284 @@
+//! PostgreSQL's `x = ANY (array)`, which the SQL rewrite
+//! (`RewriteArrayAnyAllOperation`) writes as `array_eq_any(array, x)`.
+//!
+//! Its result is PostgreSQL's three-valued one (`ExecEvalScalarArrayOp`): a
+//! NULL array gives NULL; an empty array false, whatever `x`; a match true;
+//! otherwise NULL if `x` or an element is NULL, else false. DataFusion's
+//! `array_has` gives false where an unmatched NULL element should give NULL.
+//!
+//! Once the array is a literal (an `ARRAY[..]` or a bound parameter), it
+//! simplifies to `x IN (e1, e2, ..)`, whose result is the same, NULL elements
+//! included, so the scan prunes on it and the IN list's own evaluation runs.
+//! Its arguments are typed as `array_has`'s are (`Signature::array_and_element`:
+//! the union of `x`'s and the elements' types), so the IN list compares in that
+//! type too, as PostgreSQL resolves `bpchar = ANY (text[])` as text = text.
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, OffsetSizeTrait};
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::utils::take_function_args;
+use datafusion::common::{Result, ScalarValue, exec_err};
+use datafusion::functions_nested::array_has::array_has_udf;
+use datafusion::functions_nested::make_array::make_array_udf;
+use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    in_list,
+};
+
+pub const ARRAY_EQ_ANY: &str = "array_eq_any";
+
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub struct ArrayEqAnyUDF {
+    signature: Signature,
+}
+
+impl Default for ArrayEqAnyUDF {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArrayEqAnyUDF {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::array_and_element(Volatility::Immutable),
+        }
+    }
+
+    pub fn into_scalar_udf(self) -> ScalarUDF {
+        ScalarUDF::new_from_impl(self)
+    }
+}
+
+impl ScalarUDFImpl for ArrayEqAnyUDF {
+    fn name(&self) -> &str {
+        ARRAY_EQ_ANY
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        let [array, x] = take_function_args(ARRAY_EQ_ANY, args)?;
+        if matches!(&array, Expr::Literal(scalar, _) if scalar.is_null()) {
+            let null = Expr::Literal(ScalarValue::Boolean(None), None);
+            return Ok(ExprSimplifyResult::Simplified(null));
+        }
+        Ok(match elements(&array)? {
+            Some(list) => ExprSimplifyResult::Simplified(in_list(x, list, false)),
+            None => ExprSimplifyResult::Original(vec![array, x]),
+        })
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scalar = args
+            .args
+            .iter()
+            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let rows = if scalar { 1 } else { args.number_rows };
+        let [array, x] = take_function_args(ARRAY_EQ_ANY, &args.args)?;
+        let (array, x) = (array.to_array(rows)?, x.to_array(rows)?);
+        let has = array_has_udf()
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Array(Arc::clone(&array)),
+                    ColumnarValue::Array(x.clone()),
+                ],
+                number_rows: rows,
+                ..args
+            })?
+            .to_array(rows)?;
+        let Some(has) = has.as_boolean_opt() else {
+            return exec_err!("array_has returned {}, not a boolean", has.data_type());
+        };
+        let result = eq_any(&array, &x, has)?;
+        Ok(if scalar {
+            ColumnarValue::Scalar(ScalarValue::try_from_array(&result, 0)?)
+        } else {
+            ColumnarValue::Array(result)
+        })
+    }
+}
+
+/// The elements of an array known at planning: a literal (a bound parameter's
+/// value included) or a `make_array` (`ARRAY[..]`); None for any other.
+fn elements(array: &Expr) -> Result<Option<Vec<Expr>>> {
+    Ok(match array {
+        Expr::Literal(scalar @ (ScalarValue::List(_) | ScalarValue::LargeList(_)), _) => {
+            let rows = ScalarValue::convert_array_to_scalar_vec(&scalar.to_array()?)?;
+            let row = rows.into_iter().next().flatten();
+            row.map(|values| values.into_iter().map(|v| Expr::Literal(v, None)).collect())
+        }
+        Expr::ScalarFunction(ScalarFunction { func, args }) if func == &make_array_udf() => {
+            Some(args.clone())
+        }
+        _ => None,
+    })
+}
+
+/// PostgreSQL's result from `array_has`'s: true where it matched; else false
+/// for an empty array, NULL for a NULL array, a NULL `x` or a NULL element.
+fn eq_any(array: &ArrayRef, x: &ArrayRef, has: &BooleanArray) -> Result<ArrayRef> {
+    let rows = array.len();
+    let matched = match has.nulls() {
+        Some(n) => has.values() & n.inner(),
+        None => has.values().clone(),
+    };
+    if array.data_type().is_null() {
+        return Ok(Arc::new(BooleanArray::new_null(rows)));
+    }
+    let (empty, null_element) = match array.data_type() {
+        DataType::List(_) => shape(array.as_list::<i32>()),
+        DataType::LargeList(_) => shape(array.as_list::<i64>()),
+        t => return exec_err!("{ARRAY_EQ_ANY} takes an array, not {t}"),
+    };
+    let present = |a: &dyn Array| match a.logical_nulls() {
+        Some(n) => n.into_inner(),
+        None => BooleanBuffer::new_set(rows),
+    };
+    let decided = &(&matched | &empty) | &(&present(x.as_ref()) & &!&null_element);
+    let valid = &present(array.as_ref()) & &decided;
+    Ok(Arc::new(BooleanArray::new(
+        matched,
+        Some(NullBuffer::new(valid)),
+    )))
+}
+
+/// For each row of `lists`: whether it is empty, and whether it holds a NULL.
+fn shape<O: OffsetSizeTrait>(
+    lists: &datafusion::arrow::array::GenericListArray<O>,
+) -> (BooleanBuffer, BooleanBuffer) {
+    let offsets = lists.value_offsets();
+    let range = |i: usize| (offsets[i].as_usize(), offsets[i + 1].as_usize());
+    let empty = BooleanBuffer::collect_bool(lists.len(), |i| range(i).0 == range(i).1);
+    let null_element = match lists.values().logical_nulls() {
+        Some(nulls) => BooleanBuffer::collect_bool(lists.len(), |i| {
+            let (start, end) = range(i);
+            nulls.slice(start, end - start).null_count() > 0
+        }),
+        None => BooleanBuffer::new_unset(lists.len()),
+    };
+    (empty, null_element)
+}
+
+/// Create the `array_eq_any` UDF.
+pub fn create_array_eq_any_udf() -> ScalarUDF {
+    ArrayEqAnyUDF::new().into_scalar_udf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use datafusion::arrow::array::{Int64Array, Int64Builder, ListBuilder};
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::common::config::ConfigOptions;
+    use datafusion::logical_expr::lit;
+
+    fn lists(rows: &[Option<Vec<Option<i64>>>]) -> ArrayRef {
+        let mut builder = ListBuilder::new(Int64Builder::new());
+        for row in rows {
+            match row {
+                Some(elems) => {
+                    for v in elems {
+                        builder.values().append_option(*v);
+                    }
+                    builder.append(true);
+                }
+                None => builder.append(false),
+            }
+        }
+        Arc::new(builder.finish())
+    }
+
+    fn invoke(array: ArrayRef, x: Vec<Option<i64>>) -> Vec<Option<bool>> {
+        let x: ArrayRef = Arc::new(Int64Array::from(x));
+        let rows = x.len();
+        let arg_fields = vec![
+            Arc::new(Field::new("a", array.data_type().clone(), true)),
+            Arc::new(Field::new("x", DataType::Int64, true)),
+        ];
+        let result = ArrayEqAnyUDF::new()
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(array), ColumnarValue::Array(x)],
+                arg_fields,
+                number_rows: rows,
+                return_field: Arc::new(Field::new("r", DataType::Boolean, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })
+            .unwrap()
+            .to_array(rows)
+            .unwrap();
+        result.as_boolean().iter().collect()
+    }
+
+    /// Why: `x = ANY (array)` over a column gives PostgreSQL's NULLs, which a
+    /// WHERE and NOT read: a NULL row is dropped, where false would be kept
+    /// under NOT.
+    #[test]
+    fn eq_any_gives_postgresql_nulls() {
+        let rows = vec![
+            Some(vec![Some(1), None]),    // 1 = ANY ({1, NULL}): match
+            Some(vec![Some(1), None]),    // 3: no match, a NULL element
+            Some(vec![Some(1), Some(2)]), // 3: no match
+            Some(vec![Some(1)]),          // NULL x
+            Some(vec![]),                 // NULL x, empty array
+            Some(vec![]),                 // 3, empty array
+            None,                         // NULL array
+        ];
+        let x = vec![Some(1), Some(3), Some(3), None, None, Some(3), Some(3)];
+        let want = vec![
+            Some(true),
+            None,
+            Some(false),
+            None,
+            Some(false),
+            Some(false),
+            None,
+        ];
+        assert_eq!(invoke(lists(&rows), x), want);
+    }
+
+    /// Why: once the array is a literal, `x = ANY` is an IN list, NULL
+    /// elements kept (its result is the same), so the scan prunes on it.
+    #[test]
+    fn a_literal_array_simplifies_to_an_in_list() {
+        let info = SimplifyContext::default();
+        let udf = ArrayEqAnyUDF::new();
+        let literal = ScalarValue::List(ScalarValue::new_list_nullable(
+            &[ScalarValue::Int64(Some(1)), ScalarValue::Int64(None)],
+            &DataType::Int64,
+        ));
+        let simplified = udf
+            .simplify(vec![Expr::Literal(literal, None), lit(3i64)], &info)
+            .unwrap();
+        let want = in_list(
+            lit(3i64),
+            vec![lit(1i64), lit(ScalarValue::Int64(None))],
+            false,
+        );
+        assert!(matches!(simplified, ExprSimplifyResult::Simplified(e) if e == want));
+
+        let array = Expr::ScalarFunction(ScalarFunction::new_udf(
+            make_array_udf(),
+            vec![lit(1i64), lit(2i64)],
+        ));
+        let simplified = udf.simplify(vec![array, lit(3i64)], &info).unwrap();
+        let want = in_list(lit(3i64), vec![lit(1i64), lit(2i64)], false);
+        assert!(matches!(simplified, ExprSimplifyResult::Simplified(e) if e == want));
+
+        let null = Expr::Literal(ScalarValue::Null, None);
+        let simplified = udf.simplify(vec![null, lit(3i64)], &info).unwrap();
+        let want = Expr::Literal(ScalarValue::Boolean(None), None);
+        assert!(matches!(simplified, ExprSimplifyResult::Simplified(e) if e == want));
+    }
+}

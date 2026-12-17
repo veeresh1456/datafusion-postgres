@@ -27,6 +27,7 @@ use crate::pg_catalog::context::PgCatalogContextProvider;
 use crate::pg_catalog::empty_table::EmptyTable;
 
 pub mod array_bounds_udf;
+pub mod array_eq_any_udf;
 pub mod catalog_info;
 pub mod catalog_subqueries;
 pub mod context;
@@ -1557,6 +1558,10 @@ where
     // them were only "supported" via hardcoded blacklist token substitution.
     session_context.register_udf(array_bounds_udf::create_array_upper_udf());
     session_context.register_udf(array_bounds_udf::create_array_lower_udf());
+    // `x = ANY (array)` with PostgreSQL's NULLs, which the SQL rewrite writes
+    // (`RewriteArrayAnyAllOperation`). A node that runs a plan carrying it
+    // registers it too.
+    session_context.register_udf(array_eq_any_udf::create_array_eq_any_udf());
 
     // Teach the SQL planner to accept Postgres oid-alias type names
     // (`regclass`, `regproc`, ...) -- DataFusion rejects them as unsupported
