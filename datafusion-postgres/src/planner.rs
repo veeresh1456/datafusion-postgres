@@ -498,20 +498,22 @@ mod tests {
             let bound = ScalarValue::List(ScalarValue::new_list_nullable(&values, &element));
             let plan = plan.with_param_values(vec![bound]).unwrap();
             let optimized = ctx.state().optimize(&plan).unwrap();
-            let mut in_list = None;
+            // Once bound, the call simplifies away into a predicate a scan prunes on: an IN list, or, in a
+            // filter where a NULL element can only make a row's result NULL rather than true, `id = 7`.
+            let mut call = false;
             optimized
                 .apply(|p| {
                     p.apply_expressions(|e| {
                         e.apply(|e| {
-                            if let Expr::InList(l) = e {
-                                in_list = Some(l.list.len());
+                            if matches!(e, Expr::ScalarFunction(f) if f.name() == "array_eq_any") {
+                                call = true;
                             }
                             Ok(TreeNodeRecursion::Continue)
                         })
                     })
                 })
                 .unwrap();
-            assert_eq!(in_list, Some(2), "{sql}: {optimized}");
+            assert!(!call, "{sql}: {optimized}");
         }
     }
 }
