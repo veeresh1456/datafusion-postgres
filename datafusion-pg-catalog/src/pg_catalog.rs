@@ -52,6 +52,7 @@ pub mod pg_views;
 #[cfg(feature = "pgvector")]
 pub mod pgvector;
 pub mod quote_ident_udf;
+pub mod unknown_array_udf;
 
 const PG_CATALOG_TABLE_PG_AGGREGATE: &str = "pg_aggregate";
 const PG_CATALOG_TABLE_PG_AM: &str = "pg_am";
@@ -1562,6 +1563,9 @@ where
     // (`RewriteArrayAnyAllOperation`). A node that runs a plan carrying it
     // registers it too.
     session_context.register_udf(array_eq_any_udf::create_array_eq_any_udf());
+    // A string literal on the right of `x op ANY/ALL`, typed as an array of
+    // `x`'s type (`RewriteArrayAnyAllOperation`).
+    session_context.register_udf(unknown_array_udf::create_unknown_array_udf());
 
     // Teach the SQL planner to accept Postgres oid-alias type names
     // (`regclass`, `regproc`, ...) -- DataFusion rejects them as unsupported

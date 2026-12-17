@@ -5,11 +5,9 @@ use std::ops::ControlFlow;
 
 use crate::pg_catalog::PG_CATALOG_TABLES;
 use crate::pg_catalog::array_eq_any_udf::ARRAY_EQ_ANY;
+use crate::pg_catalog::unknown_array_udf::UNKNOWN_ARRAY;
 
-use datafusion::sql::sqlparser::ast::Array;
-use datafusion::sql::sqlparser::ast::ArrayElemTypeDef;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
-use datafusion::sql::sqlparser::ast::CastKind;
 use datafusion::sql::sqlparser::ast::DataType;
 use datafusion::sql::sqlparser::ast::Expr;
 use datafusion::sql::sqlparser::ast::Function;
@@ -324,51 +322,27 @@ impl SqlStatementRewriteRule for ResolveUnqualifiedIdentifier {
 /// # String-literal array form
 ///
 /// Postgres allows an array as a single-quoted string literal, e.g.
-/// `x = ANY('{r, l, e}')`. When the right operand is such a literal this rule
-/// parses it into an `ARRAY[...]` expression first. The parsing is **naive**:
-/// it splits on commas and treats every element as a string. That is correct
-/// for the string-array case clients actually send (privilege/role char arrays,
-/// `contyp`/`stxkind` style columns), but it does not handle quoted elements
-/// containing commas, and it assumes string element types for non-string array
-/// literals. A non-string-literal right operand (a column, `ARRAY[...]`, or a
-/// function call) is passed through unchanged.
+/// `x = ANY('{r, l, e}')`, which it reads as an array of `x`'s type. Such a
+/// literal is written `unknown_array('{r, l, e}', x)`, which types it so
+/// (`unknown_array_udf.rs`): the text stays whole, for the engine's array
+/// input to read as PostgreSQL's `array_in` does (quotes, escapes, NULL).
+/// A non-string-literal right operand (a column, `ARRAY[...]`, or a function
+/// call) is passed through unchanged.
 #[derive(Debug)]
 pub struct RewriteArrayAnyAllOperation;
 
 struct RewriteArrayAnyAllOperationVisitor;
 
 impl RewriteArrayAnyAllOperationVisitor {
-    /// `right` as an array: a string literal `'{a, b}'` parsed into
-    /// `ARRAY['a', 'b']`, anything else as it is.
-    fn array_operand(right: &Expr) -> Expr {
-        if let Expr::Value(ValueWithSpan {
-            value: Value::SingleQuotedString(array_literal),
-            ..
-        }) = right
-        {
-            let array_literal = array_literal.trim();
-            if array_literal.starts_with('{') && array_literal.ends_with('}') {
-                let items = array_literal.trim_matches(|c| c == '{' || c == '}' || c == ' ');
-                let items = items.split(',').map(|s| s.trim()).filter(|s| !s.is_empty());
-
-                // Elements are treated as strings -- see the rule-level doc
-                // comment for why this naive split is sufficient for the array
-                // literals clients actually send (string-typed arrays) but does
-                // not handle quoted elements containing commas.
-                let elems = items
-                    .map(|s| {
-                        Expr::Value(Value::SingleQuotedString(s.to_string()).with_empty_span())
-                    })
-                    .collect();
-                Expr::Array(Array {
-                    elem: elems,
-                    named: true,
-                })
-            } else {
-                right.clone()
-            }
-        } else {
-            right.clone()
+    /// `right` as an array: a string literal `'{a, b}'` as
+    /// `unknown_array('{a, b}', left)`, anything else as it is.
+    fn array_operand(right: &Expr, left: &Expr) -> Expr {
+        match right {
+            Expr::Value(ValueWithSpan {
+                value: Value::SingleQuotedString(_),
+                ..
+            }) => call(UNKNOWN_ARRAY, vec![right.clone(), left.clone()]),
+            _ => right.clone(),
         }
     }
 }
@@ -392,7 +366,7 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
                 Expr::Subquery(q) => (*compare_op == BinaryOperator::Eq)
                     .then(|| in_subquery(left.as_ref(), q.as_ref(), false)),
                 array => {
-                    let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array);
+                    let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array, left);
                     match &*compare_op {
                         BinaryOperator::Eq => Some(array_eq_any(operand, left)),
                         op => negated(op).map(|op| Expr::UnaryOp {
@@ -414,7 +388,7 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
                 Expr::Subquery(q) => (*compare_op == BinaryOperator::NotEq)
                     .then(|| in_subquery(left.as_ref(), q.as_ref(), true)),
                 array => {
-                    let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array);
+                    let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array, left);
                     match &*compare_op {
                         BinaryOperator::NotEq => Some(Expr::UnaryOp {
                             op: UnaryOperator::Not,
@@ -441,13 +415,18 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
 /// included, which becomes an IN list once the array is a literal
 /// (`array_eq_any_udf.rs`).
 fn array_eq_any(array: Expr, left: &Expr) -> Expr {
+    call(ARRAY_EQ_ANY, vec![array, left.clone()])
+}
+
+/// A call of the function `name` on `args`.
+fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new(ARRAY_EQ_ANY)]),
+        name: ObjectName::from(vec![Ident::new(name)]),
         args: FunctionArguments::List(FunctionArgumentList {
-            args: vec![
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(array)),
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(left.clone())),
-            ],
+            args: args
+                .into_iter()
+                .map(|a| FunctionArg::Unnamed(FunctionArgExpr::Expr(a)))
+                .collect(),
             duplicate_treatment: None,
             clauses: vec![],
         }),
@@ -530,78 +509,6 @@ impl VisitorMut for PrependUnqualifiedPgTableNameVisitor {
 impl SqlStatementRewriteRule for PrependUnqualifiedPgTableName {
     fn rewrite(&self, mut s: Statement) -> Statement {
         let mut visitor = PrependUnqualifiedPgTableNameVisitor;
-
-        let _ = s.visit(&mut visitor);
-        s
-    }
-}
-
-#[derive(Debug)]
-pub struct FixArrayLiteral;
-
-struct FixArrayLiteralVisitor;
-
-impl FixArrayLiteralVisitor {
-    fn is_string_type(dt: &DataType) -> bool {
-        matches!(
-            dt,
-            DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::String(_)
-        )
-    }
-}
-
-impl VisitorMut for FixArrayLiteralVisitor {
-    type Break = ();
-
-    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Cast {
-            kind,
-            expr,
-            data_type,
-            ..
-        } = expr
-            && kind == &CastKind::DoubleColon
-            && let DataType::Array(arr) = data_type
-        {
-            // cast some to
-            if let Expr::Value(ValueWithSpan {
-                value: Value::SingleQuotedString(array_literal),
-                ..
-            }) = expr.as_ref()
-            {
-                let items = array_literal.trim_matches(|c| c == '{' || c == '}' || c == ' ');
-                let items = items.split(',').map(|s| s.trim()).filter(|s| !s.is_empty());
-
-                let is_text = match arr {
-                    ArrayElemTypeDef::AngleBracket(dt) => Self::is_string_type(dt.as_ref()),
-                    ArrayElemTypeDef::SquareBracket(dt, _) => Self::is_string_type(dt.as_ref()),
-                    ArrayElemTypeDef::Parenthesis(dt) => Self::is_string_type(dt.as_ref()),
-                    _ => false,
-                };
-
-                let elems = items
-                    .map(|s| {
-                        if is_text {
-                            Expr::Value(Value::SingleQuotedString(s.to_string()).with_empty_span())
-                        } else {
-                            Expr::Value(Value::Number(s.to_string(), false).with_empty_span())
-                        }
-                    })
-                    .collect();
-                **expr = Expr::Array(Array {
-                    elem: elems,
-                    named: true,
-                });
-            }
-        }
-
-        ControlFlow::Continue(())
-    }
-}
-
-impl SqlStatementRewriteRule for FixArrayLiteral {
-    fn rewrite(&self, mut s: Statement) -> Statement {
-        let mut visitor = FixArrayLiteralVisitor;
 
         let _ = s.visit(&mut visitor);
         s
@@ -1251,10 +1158,18 @@ mod tests {
             "SELECT NOT array_eq_any(current_schemas(true), a)"
         );
 
+        // An array's text stays whole, typed as an array of the left side's
+        // type: no split on its commas, which a quoted element may hold.
         assert_rewrite!(
             &rules,
             "SELECT a = ANY('{r, l, e}')",
-            "SELECT array_eq_any(ARRAY['r', 'l', 'e'], a)"
+            "SELECT array_eq_any(unknown_array('{r, l, e}', a), a)"
+        );
+
+        assert_rewrite!(
+            &rules,
+            r#"SELECT a = ANY('{"a,b", NULL}'), a <> ALL('{x}')"#,
+            r#"SELECT array_eq_any(unknown_array('{"a,b", NULL}', a), a), NOT array_eq_any(unknown_array('{x}', a), a)"#
         );
 
         assert_rewrite!(
@@ -1272,7 +1187,7 @@ mod tests {
         assert_rewrite!(
             &rules,
             "SELECT a < ANY('{r, l}'), a >= ALL('{r, l}')",
-            "SELECT NOT (a >= ALL(ARRAY['r', 'l'])), a >= ALL(ARRAY['r', 'l'])"
+            "SELECT NOT (a >= ALL(unknown_array('{r, l}', a))), a >= ALL(unknown_array('{r, l}', a))"
         );
 
         assert_rewrite!(
@@ -1350,29 +1265,6 @@ mod tests {
             &rules,
             "SELECT * FROM pg_custom_table",
             "SELECT * FROM pg_custom_table"
-        );
-    }
-
-    #[test]
-    fn test_array_literal_fix() {
-        let rules: Vec<Arc<dyn SqlStatementRewriteRule>> = vec![Arc::new(FixArrayLiteral)];
-
-        assert_rewrite!(
-            &rules,
-            "SELECT '{a, abc}'::text[]",
-            "SELECT ARRAY['a', 'abc']::TEXT[]"
-        );
-
-        assert_rewrite!(
-            &rules,
-            "SELECT '{1, 2}'::int[]",
-            "SELECT ARRAY[1, 2]::INT[]"
-        );
-
-        assert_rewrite!(
-            &rules,
-            "SELECT '{t, f}'::bool[]",
-            "SELECT ARRAY[t, f]::BOOL[]"
         );
     }
 
