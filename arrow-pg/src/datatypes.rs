@@ -129,13 +129,14 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
 }
 
 /// The Arrow type a parameter the client declared as `pg_type` at Parse takes,
-/// the type its value decodes to at Bind when the plan names no other: the
-/// scalar types with one such type (jsonb: an unshredded Variant, whose bound
-/// value is its text, read as jsonb input by the server). `None` for the rest
-/// (numeric, timestamptz, uuid, arrays, ...), which keep the type the plan
-/// infers.
+/// the type its value decodes to at Bind: the scalar types with one such type
+/// (jsonb: an unshredded Variant, whose bound value is its text, read as jsonb
+/// input by the server; numeric: a decimal of the widest precision, a bound
+/// value keeping its own precision and scale). `None` for the rest
+/// (timestamptz, uuid, arrays, ...), which keep the type the plan infers.
 pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
     Some(match *pg_type {
+        Type::NUMERIC => DataType::Decimal128(38, 0),
         Type::BOOL => DataType::Boolean,
         Type::INT2 => DataType::Int16,
         Type::INT4 => DataType::Int32,

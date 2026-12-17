@@ -136,6 +136,52 @@ where
     T::try_from(n).map_err(|_| out_of_range_error("FLOAT", n, target))
 }
 
+/// A bound numeric as a decimal of its own precision and scale; a NULL of the
+/// inferred type.
+fn numeric_scalar(
+    value: Option<Decimal>,
+    inferred: Option<&DataType>,
+) -> PgWireResult<ScalarValue> {
+    let Some(v) = value else {
+        return Ok(match inferred {
+            Some(t) => ScalarValue::try_from(t).map_err(|e| PgWireError::ApiError(Box::new(e)))?,
+            None => ScalarValue::Decimal128(None, 38, 0),
+        });
+    };
+    let digits = v
+        .mantissa()
+        .unsigned_abs()
+        .checked_ilog10()
+        .map_or(1, |l| l + 1);
+    let scale = v.scale();
+    let precision = digits.max(scale).max(1) as u8;
+    Ok(ScalarValue::Decimal128(
+        Some(v.mantissa()),
+        precision,
+        scale as i8,
+    ))
+}
+
+/// A numeric past what a bound decimal holds (28 digits) as PostgreSQL's
+/// numeric_value_out_of_range, the code its assignment to any narrower type
+/// gives, rather than a parse error.
+fn numeric_range(e: PgWireError) -> PgWireError {
+    let PgWireError::FailedToParseParameter(source) = &e else {
+        return e;
+    };
+    match source.downcast_ref::<rust_decimal::Error>() {
+        Some(
+            rust_decimal::Error::ExceedsMaximumPossibleValue
+            | rust_decimal::Error::LessThanMinimumPossibleValue,
+        ) => PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_owned(),
+            "22003".to_owned(),
+            "numeric parameter out of range".to_owned(),
+        ))),
+        _ => e,
+    }
+}
+
 fn coerce_float_value(value: Option<f64>, target: &DataType) -> PgWireResult<ScalarValue> {
     match target {
         DataType::Int8 => Ok(ScalarValue::Int8(
@@ -645,63 +691,14 @@ where
                 }
             }
             Type::NUMERIC => {
-                let value = portal.parameter::<Decimal>(i, &pg_type)?;
-                match inferenced_type {
-                    Some(DataType::Decimal128(p, s)) => {
-                        deserialized_params.push(ScalarValue::Decimal128(
-                            value.map(|mut n| {
-                                n.rescale(*s as u32);
-                                n.mantissa()
-                            }),
-                            *p,
-                            *s,
-                        ));
-                    }
-                    Some(DataType::UInt64) => {
-                        deserialized_params
-                            .push(ScalarValue::UInt64(value.and_then(|n| n.to_u64())));
-                    }
-                    Some(DataType::UInt32) => {
-                        deserialized_params
-                            .push(ScalarValue::UInt32(value.and_then(|n| n.to_u32())));
-                    }
-                    Some(DataType::Int64) => {
-                        deserialized_params
-                            .push(ScalarValue::Int64(value.and_then(|n| n.to_i64())));
-                    }
-                    Some(DataType::Int32) => {
-                        deserialized_params
-                            .push(ScalarValue::Int32(value.and_then(|n| n.to_i32())));
-                    }
-                    Some(DataType::Float64) => {
-                        deserialized_params
-                            .push(ScalarValue::Float64(value.and_then(|n| n.to_f64())));
-                    }
-                    Some(DataType::Float32) => {
-                        deserialized_params
-                            .push(ScalarValue::Float32(value.and_then(|n| n.to_f32())));
-                    }
-                    Some(target) => {
-                        return Err(invalid_parameter_error(format!(
-                            "Cannot coerce NUMERIC to {:?}",
-                            target
-                        )));
-                    }
-                    None => {
-                        let scalar = match value {
-                            None => ScalarValue::Decimal128(None, 0, 0),
-                            Some(v) => {
-                                let precision = match v.mantissa() {
-                                    0 => 1,
-                                    m => (m.abs() as f64).log10().floor() as u8 + 1,
-                                };
-                                let scale = v.scale() as i8;
-                                ScalarValue::Decimal128(Some(v.mantissa()), precision, scale)
-                            }
-                        };
-                        deserialized_params.push(scalar);
-                    }
-                }
+                // At its own precision and scale whatever the plan inferred, so
+                // the plan's coercion compares or casts it as PostgreSQL's
+                // numeric is: a rescale or an integer conversion here would
+                // round or truncate it.
+                let value = portal
+                    .parameter::<Decimal>(i, &pg_type)
+                    .map_err(numeric_range)?;
+                deserialized_params.push(numeric_scalar(value, inferenced_type)?);
             }
             Type::TIMESTAMP => {
                 let value = portal.parameter::<NaiveDateTime>(i, &pg_type)?;
@@ -1469,40 +1466,27 @@ mod tests {
         }
     }
 
+    /// A bound numeric keeps its own precision and scale whatever the plan
+    /// inferred: the plan's coercion converts it, as PostgreSQL's does.
     #[test]
-    fn test_numeric_coerce_to_decimal128_with_rescale() {
-        // Decimal::new(123, 1) = 12.3, rescale to scale 3 => 12.300 => mantissa 12300
+    fn test_numeric_keeps_its_own_type() {
         let portal = make_portal(&Decimal::new(123, 1), Type::NUMERIC);
-        assert_eq!(
-            get_result(&portal, Some(&DataType::Decimal128(10, 3))),
-            ScalarValue::Decimal128(Some(12300), 10, 3)
-        );
-    }
-
-    #[test]
-    fn test_numeric_coerce_to_uint64() {
-        let portal = make_portal(&Decimal::from(42u64), Type::NUMERIC);
-        assert_eq!(
-            get_result(&portal, Some(&DataType::UInt64)),
-            ScalarValue::UInt64(Some(42))
-        );
-    }
-
-    #[test]
-    fn test_numeric_coerce_to_float64() {
-        let portal = make_portal(&Decimal::new(314, 2), Type::NUMERIC);
-        assert_eq!(
-            get_result(&portal, Some(&DataType::Float64)),
-            ScalarValue::Float64(Some(3.14))
-        );
-    }
-
-    #[test]
-    fn test_numeric_coerce_to_int32() {
-        let portal = make_portal(&Decimal::from(42i32), Type::NUMERIC);
+        for inferred in [
+            DataType::Decimal128(10, 3),
+            DataType::Decimal128(38, 0),
+            DataType::Int64,
+            DataType::UInt64,
+            DataType::Float64,
+        ] {
+            assert_eq!(
+                get_result(&portal, Some(&inferred)),
+                ScalarValue::Decimal128(Some(123), 3, 1)
+            );
+        }
+        let portal = make_portal(&Decimal::new(-5, 2), Type::NUMERIC);
         assert_eq!(
             get_result(&portal, Some(&DataType::Int32)),
-            ScalarValue::Int32(Some(42))
+            ScalarValue::Decimal128(Some(-5), 2, 2)
         );
     }
 

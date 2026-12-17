@@ -9,35 +9,41 @@ use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, Values};
 use datafusion::prelude::Expr;
 use pgwire::api::Type;
 
-/// The plan with each parameter no use of it typed taking the type the client
-/// declared at Parse (`arrow_pg::datatypes::declared_param_type`), as
-/// PostgreSQL fixes a declared parameter's type before it analyzes the
-/// statement: `SELECT $1 = $2` declared jsonb compares jsonb, not text.
-/// DataFusion types a parameter from another operand (`$1 + 1`, `$1 = 'x'`, a
-/// column it is compared with or assigned to); one typed so in any use keeps
-/// that type in every use, and its value, decoded by the declared type, is
-/// converted to it at Bind. `Null`, which DataFusion gives two compared
-/// parameters, is no type. A declared 0 or `unknown` is unspecified, as in
+/// The plan with its parameters typed as the client declared them at Parse
+/// (`arrow_pg::datatypes::declared_param_type`), as PostgreSQL fixes a declared
+/// parameter's type before it analyzes the statement: `SELECT $1 / 2` declared
+/// float8 is float8, `id = $1` declared numeric compares numerics, and an
+/// INSERT's value declared numeric is cast to its column. Every use takes the
+/// declared type, whatever DataFusion inferred from another operand, except for
+/// text, varchar and bpchar, and jsonb: those take it only where no use of the
+/// parameter is typed (`Null`, which DataFusion gives two compared parameters,
+/// being no type), as PostgreSQL reads text declared for a number's or a date's
+/// column as that type's input (pgJDBC's setString), and DataFusion can't
+/// compare jsonb with text. A declared 0 or `unknown` is unspecified, as in
 /// PostgreSQL. Every node above a typed parameter takes the new type, as
 /// DataFusion's binding of values does (`LogicalPlan::replace_params_with_values`),
 /// so Describe names it.
 pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<LogicalPlan> {
-    // Uses typed apart (a conflict) are left as they were; Describe reports it.
-    let Ok(fields) = plan.get_parameter_fields() else {
-        return Ok(plan);
-    };
+    // Uses typed apart (a conflict) count as typed; Describe reports the conflict.
+    let fields = plan.get_parameter_fields().ok();
     let untyped = |id: &str| {
-        fields
-            .get(id)
-            .is_none_or(|f| f.as_ref().is_none_or(|f| f.data_type().is_null()))
+        fields.as_ref().is_some_and(|fields| {
+            fields
+                .get(id)
+                .is_none_or(|f| f.as_ref().is_none_or(|f| f.data_type().is_null()))
+        })
     };
     let declared: HashMap<String, FieldRef> = types
         .iter()
         .enumerate()
-        .map(|(i, t)| (format!("${}", i + 1), t))
-        .filter(|(id, _)| untyped(id))
-        .filter_map(|(id, t)| {
-            let t = arrow_pg::datatypes::declared_param_type(t.as_ref()?)?;
+        .filter_map(|(i, t)| {
+            let t = t.as_ref()?;
+            let id = format!("${}", i + 1);
+            let kept = matches!(*t, Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::JSONB);
+            if kept && !untyped(&id) {
+                return None;
+            }
+            let t = arrow_pg::datatypes::declared_param_type(t)?;
             Some((id, Arc::new(Field::new("", t, true))))
         })
         .collect();
@@ -255,17 +261,30 @@ mod tests {
         assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64);
     }
 
-    /// A parameter a use typed keeps that type in every use, whatever is
-    /// declared, so its uses never conflict: `$1 IS NULL OR id = $1` declared
-    /// int2 stays bigint, as before.
+    /// A declared scalar type is every use's type, whatever DataFusion
+    /// inferred from another operand, as in PostgreSQL: `$1 IS NULL OR id = $1`
+    /// declared int2 is int2 in both uses (widened against the bigint column
+    /// when it runs), and `$1 / 2` declared float8 is float8, so Describe names
+    /// a float8 result. Text declared for a typed use keeps the use's type.
     #[tokio::test]
-    async fn a_typed_use_keeps_its_type() {
+    async fn a_declared_scalar_type_types_every_use() {
         let sql = "SELECT id FROM t WHERE ($1 IS NULL OR id = $1)";
         let plan = planned(sql, &[Some(Type::INT2)]).await;
         let params = plan.get_parameter_types().unwrap();
-        assert_eq!(params["$1"], Some(DataType::Int64));
+        assert_eq!(params["$1"], Some(DataType::Int16));
 
-        let plan = planned("SELECT $1 + 1", &[Some(Type::FLOAT8)]).await;
+        let plan = planned("SELECT $1 / 2", &[Some(Type::FLOAT8)]).await;
+        assert_eq!(
+            plan.get_parameter_types().unwrap()["$1"],
+            Some(DataType::Float64)
+        );
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Float64);
+
+        let plan = planned("SELECT id FROM t WHERE id = $1", &[Some(Type::NUMERIC)]).await;
+        let params = plan.get_parameter_types().unwrap();
+        assert_eq!(params["$1"], Some(DataType::Decimal128(38, 0)));
+
+        let plan = planned("SELECT id FROM t WHERE id = $1", &[Some(Type::VARCHAR)]).await;
         assert_eq!(
             plan.get_parameter_types().unwrap()["$1"],
             Some(DataType::Int64)
