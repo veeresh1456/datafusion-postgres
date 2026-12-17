@@ -66,6 +66,14 @@ pub fn is_variant_type(data_type: &DataType) -> bool {
     }
 }
 
+/// An unshredded Variant's storage type, the Arrow type of a jsonb value.
+pub fn variant_storage_type() -> DataType {
+    DataType::Struct(Fields::from(vec![
+        Field::new("metadata", DataType::BinaryView, false),
+        Field::new("value", DataType::BinaryView, false),
+    ]))
+}
+
 /// Whether `field` is sent as jsonb: an unshredded Variant, or a UTF-8 field
 /// tagged `pg.type` = `jsonb`.
 pub fn is_jsonb_field(field: &Field) -> bool {

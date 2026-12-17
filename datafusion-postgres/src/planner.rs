@@ -1,11 +1,54 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::expr::Placeholder;
 use datafusion::prelude::Expr;
 use pgwire::api::Type;
+
+/// The plan with each parameter it leaves untyped typed as the client declared
+/// it at Parse (`arrow_pg::datatypes::declared_param_type`), as PostgreSQL
+/// fixes a declared parameter's type before it analyzes the statement: `SELECT
+/// $1 = $2` declared jsonb compares jsonb, not text. A declared type of 0 or
+/// `unknown` is unspecified, as in PostgreSQL. A parameter the plan typed from
+/// its context (a column it is compared with or assigned to) keeps that type;
+/// its value, decoded by the declared type, is converted to it at Bind.
+pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<LogicalPlan> {
+    let declared: HashMap<String, FieldRef> = types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let t = arrow_pg::datatypes::declared_param_type(t.as_ref()?)?;
+            Some((format!("${}", i + 1), Arc::new(Field::new("", t, true))))
+        })
+        .collect();
+    if declared.is_empty() {
+        return Ok(plan);
+    }
+    plan.transform_up_with_subqueries(|plan| {
+        let typed = plan.map_expressions(|e| {
+            e.transform_up(|e| {
+                Ok(match e {
+                    Expr::Placeholder(p) if p.field.is_none() => match declared.get(&p.id) {
+                        Some(field) => Transformed::yes(Expr::Placeholder(
+                            Placeholder::new_with_field(p.id, Some(Arc::clone(field))),
+                        )),
+                        None => Transformed::no(Expr::Placeholder(p)),
+                    },
+                    e => Transformed::no(e),
+                })
+            })
+        })?;
+        match typed.transformed {
+            true => typed.map_data(|plan| plan.recompute_schema()),
+            false => Ok(typed),
+        }
+    })
+    .map(|t| t.data)
+}
 
 fn extract_placeholder_cast_types(plan: &LogicalPlan) -> Result<HashMap<String, Option<DataType>>> {
     let mut placeholder_types = HashMap::new();
@@ -148,4 +191,62 @@ pub fn ordered_parameter_entries(
         .into_iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::logical_expr::{LogicalPlanBuilder, placeholder};
+
+    use super::*;
+
+    /// A parameter the client declared and the plan left untyped takes the
+    /// declared type (jsonb an unshredded Variant, int8 Int64); an unspecified
+    /// one (`None`, `unknown`) and one the plan typed keep theirs.
+    #[test]
+    fn declared_types_type_untyped_parameters() {
+        let typed = Expr::Placeholder(Placeholder::new_with_field(
+            "$4".into(),
+            Some(Arc::new(Field::new("", DataType::Utf8, true))),
+        ));
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![
+                placeholder("$1").eq(placeholder("$2")),
+                placeholder("$3"),
+                typed,
+                placeholder("$5"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        let types = [
+            Some(Type::JSONB),
+            Some(Type::JSONB),
+            None,
+            Some(Type::INT8),
+            Some(Type::UNKNOWN),
+        ];
+        let plan = with_declared_types(plan, &types).unwrap();
+        let params = plan.get_parameter_types().unwrap();
+        let jsonb = arrow_pg::datatypes::declared_param_type(&Type::JSONB);
+        assert!(jsonb.as_ref().is_some_and(arrow_pg::jsonb::is_variant_type));
+        assert_eq!(params["$1"], jsonb);
+        assert_eq!(params["$2"], jsonb);
+        assert_eq!(params["$3"], None);
+        assert_eq!(params["$4"], Some(DataType::Utf8));
+        assert_eq!(params["$5"], None);
+
+        let int8 = with_declared_types(
+            LogicalPlanBuilder::empty(true)
+                .project(vec![placeholder("$1")])
+                .unwrap()
+                .build()
+                .unwrap(),
+            &[Some(Type::INT8)],
+        )
+        .unwrap();
+        assert_eq!(
+            int8.get_parameter_types().unwrap()["$1"],
+            Some(DataType::Int64)
+        );
+    }
 }

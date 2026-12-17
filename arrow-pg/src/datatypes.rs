@@ -128,6 +128,30 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
     Ok(datatype)
 }
 
+/// The Arrow type a parameter the client declared as `pg_type` at Parse takes,
+/// the type its value decodes to at Bind when the plan names no other: the
+/// scalar types with one such type (jsonb: an unshredded Variant, whose bound
+/// value is its text, read as jsonb input by the server). `None` for the rest
+/// (numeric, timestamptz, uuid, arrays, ...), which keep the type the plan
+/// infers.
+pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
+    Some(match *pg_type {
+        Type::BOOL => DataType::Boolean,
+        Type::INT2 => DataType::Int16,
+        Type::INT4 => DataType::Int32,
+        Type::INT8 => DataType::Int64,
+        Type::FLOAT4 => DataType::Float32,
+        Type::FLOAT8 => DataType::Float64,
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR => DataType::Utf8,
+        Type::BYTEA => DataType::Binary,
+        Type::DATE => DataType::Date32,
+        Type::TIME => DataType::Time64(TimeUnit::Microsecond),
+        Type::TIMESTAMP => DataType::Timestamp(TimeUnit::Microsecond, None),
+        Type::JSONB => crate::jsonb::variant_storage_type(),
+        _ => return None,
+    })
+}
+
 /// Field metadata key marking an `Int32` Arrow field as a Postgres oid /
 /// oid-alias column.
 ///

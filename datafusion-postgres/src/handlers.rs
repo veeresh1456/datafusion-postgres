@@ -403,7 +403,7 @@ impl QueryParser for Parser {
         &self,
         client: &C,
         sql: &str,
-        _types: &[Option<Type>],
+        types: &[Option<Type>],
     ) -> PgWireResult<Option<Self::Statement>>
     where
         C: ClientInfo + Unpin + Send + Sync,
@@ -428,13 +428,16 @@ impl QueryParser for Parser {
                 .handle_extended_parse_query(&statement, context, client)
                 .await
             {
-                return Ok(Some((query, Some((statement, logical_plan?)))));
+                let logical_plan = planner::with_declared_types(logical_plan?, types)
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+                return Ok(Some((query, Some((statement, logical_plan)))));
             }
         }
 
         let logical_plan = state
             .statement_to_plan(Statement::Statement(Box::new(statement.clone())))
             .await
+            .and_then(|plan| planner::with_declared_types(plan, types))
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         Ok(Some((query, Some((statement, logical_plan)))))
     }
