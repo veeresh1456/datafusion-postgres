@@ -20,11 +20,12 @@ use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::utils::take_function_args;
-use datafusion::common::{Result, ScalarValue, exec_err};
+use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion::functions_nested::array_has::array_has_udf;
 use datafusion::functions_nested::make_array::make_array_udf;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
     in_list,
@@ -46,7 +47,7 @@ impl Default for ArrayEqAnyUDF {
 impl ArrayEqAnyUDF {
     pub fn new() -> Self {
         Self {
-            signature: Signature::array_and_element(Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 
@@ -66,6 +67,28 @@ impl ScalarUDFImpl for ArrayEqAnyUDF {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Boolean)
+    }
+
+    /// The array's elements and `x` as their common type, as DataFusion's
+    /// array-and-element signature resolves it, but cast to it on both sides:
+    /// that signature casts no decimal to another, so `numeric(5,2)` against
+    /// a list of numeric(38,20) failed to plan.
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let [array, x] = take_function_args(ARRAY_EQ_ANY, arg_types)?;
+        let element = match array {
+            DataType::Null => return Ok(vec![DataType::Null, x.clone()]),
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => f,
+            t => return plan_err!("{ARRAY_EQ_ANY} takes an array, not {t}"),
+        };
+        let Some(common) = type_union_resolution(&[element.data_type().clone(), x.clone()]) else {
+            return plan_err!("{ARRAY_EQ_ANY} can't compare {x} with the elements of {array}");
+        };
+        let field = Arc::new(element.as_ref().clone().with_data_type(common.clone()));
+        let array = match array {
+            DataType::LargeList(_) => DataType::LargeList(field),
+            _ => DataType::List(field),
+        };
+        Ok(vec![array, common])
     }
 
     fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> Result<ExprSimplifyResult> {
