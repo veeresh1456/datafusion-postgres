@@ -10,6 +10,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::io::Write;
 use std::num::IntErrorKind;
 
 use bytes::{BufMut, BytesMut};
@@ -244,22 +245,72 @@ pub struct NumericOut {
     pub scale: i8,
 }
 
+/// A numeric's digits as written, held on the stack: the integer digits and
+/// the zeros after them (a negative arrow scale's), then the fraction's
+/// leading zeros and its digits. No leading zero is in `int`.
+struct Pieces<'a> {
+    int: &'a [u8],
+    int_zeros: usize,
+    frac_zeros: usize,
+    frac: &'a [u8],
+}
+
+impl Pieces<'_> {
+    fn int_len(&self) -> usize {
+        self.int.len() + self.int_zeros
+    }
+
+    fn frac_len(&self) -> usize {
+        self.frac_zeros + self.frac.len()
+    }
+}
+
+/// The digits of an i128's magnitude: at most 39.
+const MAX_I128_DIGITS: usize = 39;
+
+/// The most digits a numeric of an i128 and an i8 scale writes, padded to
+/// base-10000 groups: 39 digits and 128 zeros (a scale of -128), or 127
+/// fraction digits, plus 3 each side.
+const MAX_PADDED: usize = 176;
+
 impl NumericOut {
-    /// Its integer digits ("0" when none) and its `scale` fraction digits.
-    fn parts(&self) -> (String, String) {
-        let digits = self.mantissa.unsigned_abs().to_string();
+    /// Its pieces over `buf`, which takes the magnitude's digits (std's
+    /// formatting, no allocation).
+    fn pieces<'a>(&self, buf: &'a mut [u8; MAX_I128_DIGITS]) -> Result<Pieces<'a>, BoxError> {
+        let mut free = &mut buf[..];
+        write!(free, "{}", self.mantissa.unsigned_abs())?;
+        let n = MAX_I128_DIGITS - free.len();
+        let digits = &buf[..n];
+        let none = Pieces {
+            int: &[],
+            int_zeros: 0,
+            frac_zeros: 0,
+            frac: &[],
+        };
         // A negative scale (arrow allows one) multiplies by a power of ten.
         let Ok(scale) = usize::try_from(self.scale) else {
-            let zeros = usize::from(self.scale.unsigned_abs());
-            return match self.mantissa {
-                0 => ("0".to_owned(), String::new()),
-                _ => (digits + &"0".repeat(zeros), String::new()),
-            };
+            let int_zeros = usize::from(self.scale.unsigned_abs());
+            return Ok(match self.mantissa {
+                0 => none,
+                _ => Pieces {
+                    int: digits,
+                    int_zeros,
+                    ..none
+                },
+            });
         };
-        match digits.len().checked_sub(scale) {
-            Some(0) | None => ("0".to_owned(), "0".repeat(scale - digits.len()) + &digits),
-            Some(split) => (digits[..split].to_owned(), digits[split..].to_owned()),
-        }
+        Ok(match n.checked_sub(scale) {
+            Some(split) if split > 0 => Pieces {
+                int: &digits[..split],
+                frac: &digits[split..],
+                ..none
+            },
+            _ => Pieces {
+                frac_zeros: scale - n,
+                frac: digits,
+                ..none
+            },
+        })
     }
 }
 
@@ -275,14 +326,22 @@ impl ToSqlText for NumericOut {
                 ty.clone(),
             )));
         }
-        let (int, frac) = self.parts();
+        let mut buf = [0; MAX_I128_DIGITS];
+        let p = self.pieces(&mut buf)?;
         if self.mantissa < 0 {
             out.put_u8(b'-');
         }
-        out.put_slice(int.as_bytes());
-        if !frac.is_empty() {
+        match p.int_len() {
+            0 => out.put_u8(b'0'),
+            _ => {
+                out.put_slice(p.int);
+                out.put_bytes(b'0', p.int_zeros);
+            }
+        }
+        if p.frac_len() > 0 {
             out.put_u8(b'.');
-            out.put_slice(frac.as_bytes());
+            out.put_bytes(b'0', p.frac_zeros);
+            out.put_slice(p.frac);
         }
         Ok(IsNull::No)
     }
@@ -293,32 +352,36 @@ impl ToSql for NumericOut {
     /// first, the sign, the scale, then the digits, without leading or
     /// trailing zero digits (a zero has none, weight 0).
     fn to_sql(&self, _ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
-        let (int, frac) = self.parts();
-        let int = int.trim_start_matches('0');
-        let lead = (4 - int.len() % 4) % 4;
-        let trail = (4 - frac.len() % 4) % 4;
-        let digits = format!("{}{int}{frac}{}", "0".repeat(lead), "0".repeat(trail));
-        let mut groups: Vec<u16> = digits
-            .as_bytes()
-            .chunks(4)
-            .map(|c| c.iter().fold(0, |n, d| n * 10 + u16::from(d - b'0')))
-            .collect();
-        let mut weight = i16::try_from((lead + int.len()) / 4)? - 1;
-        while groups.first() == Some(&0) {
-            groups.remove(0);
-            weight -= 1;
-        }
-        while groups.last() == Some(&0) {
-            groups.pop();
-        }
-        if groups.is_empty() {
-            weight = 0;
-        }
-        out.put_i16(i16::try_from(groups.len())?);
+        let mut buf = [0; MAX_I128_DIGITS];
+        let p = self.pieces(&mut buf)?;
+        // The digits padded with zeros to whole groups on both sides of the point.
+        let lead = (4 - p.int_len() % 4) % 4;
+        let mut padded = [b'0'; MAX_PADDED];
+        let at = lead;
+        padded[at..at + p.int.len()].copy_from_slice(p.int);
+        let at = lead + p.int_len() + p.frac_zeros;
+        padded[at..at + p.frac.len()].copy_from_slice(p.frac);
+        let len = (at + p.frac.len()).div_ceil(4) * 4;
+        let group = |g: usize| {
+            padded[4 * g..4 * g + 4]
+                .iter()
+                .fold(0, |n, d| n * 10 + u16::from(d - b'0'))
+        };
+        let groups = len / 4;
+        let first = (0..groups).find(|g| group(*g) != 0);
+        let last = (0..groups).rev().find(|g| group(*g) != 0);
+        let (first, last, weight) = match (first, last) {
+            (Some(first), Some(last)) => {
+                let weight = i16::try_from((lead + p.int_len()) / 4)? - 1 - i16::try_from(first)?;
+                (first, last + 1, weight)
+            }
+            _ => (0, 0, 0),
+        };
+        out.put_i16(i16::try_from(last - first)?);
         out.put_i16(weight);
         out.put_u16(if self.mantissa < 0 { 0x4000 } else { 0 });
-        out.put_u16(u16::try_from(frac.len())?);
-        groups.iter().for_each(|g| out.put_u16(*g));
+        out.put_u16(u16::try_from(p.frac_len())?);
+        (first..last).for_each(|g| out.put_u16(group(g)));
         Ok(IsNull::No)
     }
 
@@ -397,6 +460,36 @@ mod tests {
         assert_eq!(out_binary(0, 2).0, vec![0, 0, 0, 2]);
         // 0.0001: weight -1, one group 1
         assert_eq!(out_binary(1, 4).0, vec![1, 0xFFFF, 0, 4, 1]);
+        // 10000: a trailing integer zero group dropped; 1e-38: nine leading
+        // fraction zero groups dropped (weight -10); 12 at scale -2: 1200
+        assert_eq!(out_binary(10000, 0).0, vec![1, 1, 0, 0, 1]);
+        assert_eq!(out_binary(1, 38).0, vec![1, 0xFFF6, 0, 38, 100]);
+        assert_eq!(out_binary(12, -2).0, vec![1, 0, 0, 0, 1200]);
+        assert_eq!(
+            out_text(i128::MIN, 0),
+            "-170141183460469231731687303715884105728"
+        );
+        assert_eq!(
+            out_text(i128::MIN, 38),
+            "-1.70141183460469231731687303715884105728"
+        );
+        let (_, read) = out_binary(i128::MIN, 38);
+        assert_eq!(
+            (read.digits.as_str(), read.scale),
+            ("170141183460469231731687303715884105728", 38)
+        );
+        // A list's elements
+        let list = vec![
+            Some(NumericOut {
+                mantissa: 150,
+                scale: 2,
+            }),
+            None,
+        ];
+        let mut out = BytesMut::new();
+        list.to_sql_text(&Type::NUMERIC_ARRAY, &mut out, &FormatOptions::default())
+            .unwrap();
+        assert_eq!(&out[..], b"{1.50,NULL}");
     }
 
     fn text(s: &str) -> Result<NumericParam, BoxError> {
