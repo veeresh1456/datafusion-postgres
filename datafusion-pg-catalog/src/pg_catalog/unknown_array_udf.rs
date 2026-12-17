@@ -5,7 +5,11 @@
 //!
 //! Its coercion casts the text to a list of `x`'s type (text for an untyped
 //! NULL `x`); the engine's array input reads that cast's text as PostgreSQL's
-//! `array_in` does. Once its argument is planned, the call is that argument:
+//! `array_in` does. A decimal `x`'s elements are typed wider than `x`, at 15
+//! places at least (a float8's digits): PostgreSQL resolves the literal as a
+//! `numeric[]` without a typmod, so `price = ANY ('{1.234}')` is false for a
+//! numeric(10,2) price, where reading the elements at `x`'s scale would round
+//! them to a match. Once its argument is planned, the call is that argument:
 //! it simplifies away, and run as it is it returns it unchanged.
 
 use std::sync::Arc;
@@ -42,17 +46,22 @@ impl ScalarUDFImpl for UnknownArrayUDF {
         &self.signature
     }
 
-    /// The text as a list of `x`'s type, `x` as it is.
+    /// The text as a list of `x`'s type, `x` as it is. A list, the coerced
+    /// text, is kept: an expression's type is checked again against the
+    /// signature after coercion (`fields_with_udf`), with its arguments' types.
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let [text, x] = take_function_args(UNKNOWN_ARRAY, arg_types)?;
-        if !matches!(
-            text,
-            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::List(_)
-        ) {
-            return plan_err!("{UNKNOWN_ARRAY} takes an array's text, not {text}");
+        match text {
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {}
+            DataType::List(_) => return Ok(vec![text.clone(), x.clone()]),
+            _ => return plan_err!("{UNKNOWN_ARRAY} takes an array's text, not {text}"),
         }
         let element = match x {
             DataType::Null => DataType::Utf8,
+            DataType::Decimal32(_, s)
+            | DataType::Decimal64(_, s)
+            | DataType::Decimal128(_, s)
+            | DataType::Decimal256(_, s) => DataType::Decimal128(38, (*s).max(15)),
             t => t.clone(),
         };
         let list = DataType::List(Arc::new(Field::new_list_field(element, true)));
