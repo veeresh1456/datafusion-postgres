@@ -12,6 +12,8 @@ use datafusion::sql::sqlparser::ast::CastKind;
 use datafusion::sql::sqlparser::ast::DataType;
 use datafusion::sql::sqlparser::ast::Expr;
 use datafusion::sql::sqlparser::ast::Function;
+use datafusion::sql::sqlparser::ast::FunctionArg;
+use datafusion::sql::sqlparser::ast::FunctionArgExpr;
 use datafusion::sql::sqlparser::ast::FunctionArgumentList;
 use datafusion::sql::sqlparser::ast::FunctionArguments;
 use datafusion::sql::sqlparser::ast::Ident;
@@ -306,16 +308,17 @@ impl SqlStatementRewriteRule for ResolveUnqualifiedIdentifier {
 /// anti join, as PostgreSQL plans an ANY sublink. Every other operator over a
 /// subquery stays a set comparison (DataFusion's SetComparison).
 ///
-/// Over an array written out, `x = ANY (ARRAY[a, b])` is written `x IN (a, b)`
-/// and `x <> ALL (ARRAY[a, b])` `x NOT IN (a, b)`. Over any other array,
-/// `x <op> ALL (arr)` is left to DataFusion's `plan_all_op`, which is
-/// NULL-aware: a NULL array gives NULL, an empty array true, a NULL left side
-/// NULL, an element that decides false, and otherwise a NULL element NULL.
-/// `x <op> ANY (arr)` is written `NOT (x <negated op> ALL (arr))`, SQL's own
-/// equivalence, because DataFusion's `plan_any_op` lowers `= ANY` to
-/// `array_has`, which gives false where an unmatched NULL element should give
-/// NULL (`3 = ANY (ARRAY[1, NULL])`). The comparison operators =, <>, <, <=, >
-/// and >= are handled; the others are left untouched.
+/// Over an `ARRAY[..]` of literals, none of them NULL, `x = ANY` is written
+/// `array_contains(arr, x)` and `x <> ALL` `NOT array_contains(arr, x)`, which
+/// are exact there. Over any other array, `x <op> ALL (arr)` is left to
+/// DataFusion's `plan_all_op`, which is NULL-aware: a NULL array gives NULL, an
+/// empty array true, a NULL left side NULL, an element that decides false, and
+/// otherwise a NULL element NULL. `x <op> ANY (arr)` is written
+/// `NOT (x <negated op> ALL (arr))`, SQL's own equivalence, because
+/// DataFusion's `plan_any_op` lowers `= ANY` to `array_has`, which gives false
+/// where an unmatched NULL element should give NULL (`3 = ANY (ARRAY[1, NULL])`).
+/// The comparison operators =, <>, <, <=, > and >= are handled; the others are
+/// left untouched.
 ///
 /// # String-literal array form
 ///
@@ -389,8 +392,8 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
                     .then(|| in_subquery(left.as_ref(), q.as_ref(), false)),
                 array => {
                     let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array);
-                    match (compare_op, listed(&operand)) {
-                        (BinaryOperator::Eq, Some(list)) => Some(in_list(left, list, false)),
+                    match (compare_op, literal_values(&operand)) {
+                        (BinaryOperator::Eq, true) => Some(array_contains(operand, left)),
                         _ => negated(compare_op).map(|op| Expr::UnaryOp {
                             op: UnaryOperator::Not,
                             expr: Box::new(Expr::Nested(Box::new(Expr::AllOp {
@@ -411,8 +414,11 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
                     .then(|| in_subquery(left.as_ref(), q.as_ref(), true)),
                 array => {
                     let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array);
-                    match (compare_op, listed(&operand)) {
-                        (BinaryOperator::NotEq, Some(list)) => Some(in_list(left, list, true)),
+                    match (compare_op, literal_values(&operand)) {
+                        (BinaryOperator::NotEq, true) => Some(Expr::UnaryOp {
+                            op: UnaryOperator::Not,
+                            expr: Box::new(array_contains(operand, left)),
+                        }),
                         _ => (operand != *array).then(|| Expr::AllOp {
                             left: left.clone(),
                             compare_op: compare_op.clone(),
@@ -430,23 +436,36 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
     }
 }
 
-/// The elements of an `ARRAY[..]` written out, if it has any: `x = ANY` of them
-/// is `x IN` them and `x <> ALL` is `x NOT IN`, as PostgreSQL itself plans
-/// `x IN (..)` as `x = ANY (ARRAY[..])`. DataFusion's IN list is NULL-aware and
-/// keeps its fast path and the scan's pruning, which `x <> ALL`'s CASE would not.
-fn listed(array: &Expr) -> Option<&[Expr]> {
-    match array {
-        Expr::Array(Array { elem, .. }) if !elem.is_empty() => Some(elem),
-        _ => None,
-    }
+/// Whether `array` is an `ARRAY[..]` of literals, none of them NULL. Over one,
+/// `x = ANY` is exactly `array_contains`, which gives NULL for a NULL `x` and
+/// can't meet a NULL element, and which DataFusion simplifies to an IN list
+/// (functions-nested array_has.rs), keeping the scan's pruning that the ALL
+/// form's CASE would lose. The array keeps its own type, as PostgreSQL's does
+/// (an IN list would take the left side's).
+fn literal_values(array: &Expr) -> bool {
+    let value =
+        |e: &Expr| matches!(e, Expr::Value(ValueWithSpan { value, .. }) if *value != Value::Null);
+    matches!(array, Expr::Array(Array { elem, .. }) if !elem.is_empty() && elem.iter().all(value))
 }
 
-fn in_list(left: &Expr, list: &[Expr], negated: bool) -> Expr {
-    Expr::InList {
-        expr: Box::new(left.clone()),
-        list: list.to_vec(),
-        negated,
-    }
+fn array_contains(array: Expr, left: &Expr) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new("array_contains")]),
+        args: FunctionArguments::List(FunctionArgumentList {
+            args: vec![
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(array)),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(left.clone())),
+            ],
+            duplicate_treatment: None,
+            clauses: vec![],
+        }),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
 }
 
 /// The comparison operator that is `op`'s negation, so `x op ANY (arr)` is
@@ -1239,23 +1258,29 @@ mod tests {
             "SELECT a <> ALL(current_schemas(true))"
         );
 
-        // An array written out is an IN list.
+        // An array of literals, none NULL, is array_contains.
         assert_rewrite!(
             &rules,
             "SELECT a = ANY('{r, l, e}')",
-            "SELECT a IN ('r', 'l', 'e')"
+            "SELECT array_contains(ARRAY['r', 'l', 'e'], a)"
         );
 
         assert_rewrite!(
             &rules,
-            "SELECT a <> ALL('{r, l}')",
-            "SELECT a NOT IN ('r', 'l')"
+            "SELECT a <> ALL(ARRAY[1, 2])",
+            "SELECT NOT array_contains(ARRAY[1, 2], a)"
         );
 
         assert_rewrite!(
             &rules,
             "SELECT a = ANY(ARRAY[1, NULL]), a <> ALL(ARRAY[1, NULL])",
-            "SELECT a IN (1, NULL), a NOT IN (1, NULL)"
+            "SELECT NOT (a <> ALL(ARRAY[1, NULL])), a <> ALL(ARRAY[1, NULL])"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a = ANY(ARRAY[b, 1])",
+            "SELECT NOT (a <> ALL(ARRAY[b, 1]))"
         );
 
         assert_rewrite!(
