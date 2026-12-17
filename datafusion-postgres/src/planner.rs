@@ -4,35 +4,51 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
-use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::expr::Placeholder;
+use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, Values};
 use datafusion::prelude::Expr;
 use pgwire::api::Type;
 
-/// The plan with each parameter it leaves untyped typed as the client declared
-/// it at Parse (`arrow_pg::datatypes::declared_param_type`), as PostgreSQL
-/// fixes a declared parameter's type before it analyzes the statement: `SELECT
-/// $1 = $2` declared jsonb compares jsonb, not text. A declared type of 0 or
-/// `unknown` is unspecified, as in PostgreSQL. A parameter the plan typed from
-/// its context (a column it is compared with or assigned to) keeps that type;
-/// its value, decoded by the declared type, is converted to it at Bind.
+/// The plan with each parameter no use of it typed taking the type the client
+/// declared at Parse (`arrow_pg::datatypes::declared_param_type`), as
+/// PostgreSQL fixes a declared parameter's type before it analyzes the
+/// statement: `SELECT $1 = $2` declared jsonb compares jsonb, not text.
+/// DataFusion types a parameter from another operand (`$1 + 1`, `$1 = 'x'`, a
+/// column it is compared with or assigned to); one typed so in any use keeps
+/// that type in every use, and its value, decoded by the declared type, is
+/// converted to it at Bind. `Null`, which DataFusion gives two compared
+/// parameters, is no type. A declared 0 or `unknown` is unspecified, as in
+/// PostgreSQL. Every node above a typed parameter takes the new type, as
+/// DataFusion's binding of values does (`LogicalPlan::replace_params_with_values`),
+/// so Describe names it.
 pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<LogicalPlan> {
+    // Uses typed apart (a conflict) are left as they were; Describe reports it.
+    let Ok(fields) = plan.get_parameter_fields() else {
+        return Ok(plan);
+    };
+    let untyped = |id: &str| {
+        fields
+            .get(id)
+            .is_none_or(|f| f.as_ref().is_none_or(|f| f.data_type().is_null()))
+    };
     let declared: HashMap<String, FieldRef> = types
         .iter()
         .enumerate()
-        .filter_map(|(i, t)| {
+        .map(|(i, t)| (format!("${}", i + 1), t))
+        .filter(|(id, _)| untyped(id))
+        .filter_map(|(id, t)| {
             let t = arrow_pg::datatypes::declared_param_type(t.as_ref()?)?;
-            Some((format!("${}", i + 1), Arc::new(Field::new("", t, true))))
+            Some((id, Arc::new(Field::new("", t, true))))
         })
         .collect();
     if declared.is_empty() {
         return Ok(plan);
     }
     plan.transform_up_with_subqueries(|plan| {
-        let typed = plan.map_expressions(|e| {
+        plan.map_expressions(|e| {
             e.transform_up(|e| {
                 Ok(match e {
-                    Expr::Placeholder(p) if p.field.is_none() => match declared.get(&p.id) {
+                    Expr::Placeholder(p) => match declared.get(&p.id) {
                         Some(field) => Transformed::yes(Expr::Placeholder(
                             Placeholder::new_with_field(p.id, Some(Arc::clone(field))),
                         )),
@@ -41,13 +57,19 @@ pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<
                     e => Transformed::no(e),
                 })
             })
-        })?;
-        match typed.transformed {
-            true => typed.map_data(|plan| plan.recompute_schema()),
-            false => Ok(typed),
-        }
+        })?
+        .map_data(schema_updated)
     })
     .map(|t| t.data)
+}
+
+/// `plan` with its schema recomputed from its expressions, a VALUES' too, as
+/// DataFusion's `update_schema_data_type` does when it binds values.
+fn schema_updated(plan: LogicalPlan) -> Result<LogicalPlan> {
+    match plan {
+        LogicalPlan::Values(Values { values, .. }) => LogicalPlanBuilder::values(values)?.build(),
+        plan => plan.recompute_schema(),
+    }
 }
 
 fn extract_placeholder_cast_types(plan: &LogicalPlan) -> Result<HashMap<String, Option<DataType>>> {
@@ -195,57 +217,57 @@ pub fn ordered_parameter_entries(
 
 #[cfg(test)]
 mod tests {
-    use datafusion::logical_expr::{LogicalPlanBuilder, placeholder};
+    use datafusion::prelude::SessionContext;
 
     use super::*;
 
-    /// A parameter the client declared and the plan left untyped takes the
-    /// declared type (jsonb an unshredded Variant, int8 Int64); an unspecified
-    /// one (`None`, `unknown`) and one the plan typed keep theirs.
-    #[test]
-    fn declared_types_type_untyped_parameters() {
-        let typed = Expr::Placeholder(Placeholder::new_with_field(
-            "$4".into(),
-            Some(Arc::new(Field::new("", DataType::Utf8, true))),
-        ));
-        let plan = LogicalPlanBuilder::empty(true)
-            .project(vec![
-                placeholder("$1").eq(placeholder("$2")),
-                placeholder("$3"),
-                typed,
-                placeholder("$5"),
-            ])
-            .unwrap()
-            .build()
-            .unwrap();
+    async fn planned(sql: &str, types: &[Option<Type>]) -> LogicalPlan {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (id BIGINT)").await.unwrap();
+        let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+        with_declared_types(plan, types).unwrap()
+    }
+
+    /// Planned from SQL, as Parse plans it. Two compared parameters, which
+    /// DataFusion types `Null`, take their declared type (jsonb an unshredded
+    /// Variant); an unspecified one (`None`, `unknown`) keeps none; and the
+    /// result column above them, in a subquery too, takes the new type.
+    #[tokio::test]
+    async fn declared_types_type_untyped_parameters() {
+        let jsonb = arrow_pg::datatypes::declared_param_type(&Type::JSONB);
+        assert!(jsonb.as_ref().is_some_and(arrow_pg::jsonb::is_variant_type));
         let types = [
             Some(Type::JSONB),
             Some(Type::JSONB),
             None,
-            Some(Type::INT8),
             Some(Type::UNKNOWN),
         ];
-        let plan = with_declared_types(plan, &types).unwrap();
+        let plan = planned("SELECT $1 = $2, $3, $4", &types).await;
         let params = plan.get_parameter_types().unwrap();
-        let jsonb = arrow_pg::datatypes::declared_param_type(&Type::JSONB);
-        assert!(jsonb.as_ref().is_some_and(arrow_pg::jsonb::is_variant_type));
         assert_eq!(params["$1"], jsonb);
         assert_eq!(params["$2"], jsonb);
-        assert_eq!(params["$3"], None);
-        assert_eq!(params["$4"], Some(DataType::Utf8));
-        assert_eq!(params["$5"], None);
+        assert!(params["$3"].as_ref().is_none_or(DataType::is_null));
+        assert!(params["$4"].as_ref().is_none_or(DataType::is_null));
 
-        let int8 = with_declared_types(
-            LogicalPlanBuilder::empty(true)
-                .project(vec![placeholder("$1")])
-                .unwrap()
-                .build()
-                .unwrap(),
-            &[Some(Type::INT8)],
-        )
-        .unwrap();
+        let plan = planned("SELECT x FROM (SELECT $1 AS x) s", &[Some(Type::INT8)]).await;
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64);
+        let plan = planned("SELECT * FROM (VALUES ($1)) v(x)", &[Some(Type::INT8)]).await;
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64);
+    }
+
+    /// A parameter a use typed keeps that type in every use, whatever is
+    /// declared, so its uses never conflict: `$1 IS NULL OR id = $1` declared
+    /// int2 stays bigint, as before.
+    #[tokio::test]
+    async fn a_typed_use_keeps_its_type() {
+        let sql = "SELECT id FROM t WHERE ($1 IS NULL OR id = $1)";
+        let plan = planned(sql, &[Some(Type::INT2)]).await;
+        let params = plan.get_parameter_types().unwrap();
+        assert_eq!(params["$1"], Some(DataType::Int64));
+
+        let plan = planned("SELECT $1 + 1", &[Some(Type::FLOAT8)]).await;
         assert_eq!(
-            int8.get_parameter_types().unwrap()["$1"],
+            plan.get_parameter_types().unwrap()["$1"],
             Some(DataType::Int64)
         );
     }
