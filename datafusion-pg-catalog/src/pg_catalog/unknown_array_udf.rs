@@ -68,6 +68,12 @@ impl ScalarUDFImpl for UnknownArrayUDF {
         Ok(vec![list, x.clone()])
     }
 
+    /// Named by its text, as the literal the user wrote.
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        let [text, _] = take_function_args(UNKNOWN_ARRAY, args)?;
+        Ok(text.schema_name().to_string())
+    }
+
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         let [array, _] = take_function_args(UNKNOWN_ARRAY, arg_types)?;
         Ok(array.clone())

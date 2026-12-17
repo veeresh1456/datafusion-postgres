@@ -18,6 +18,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, OffsetSizeTrait};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::utils::take_function_args;
 use datafusion::common::{Result, ScalarValue, exec_err};
 use datafusion::functions_nested::array_has::array_has_udf;
@@ -114,7 +115,20 @@ fn elements(array: &Expr) -> Result<Option<Vec<Expr>>> {
         Expr::Literal(scalar @ (ScalarValue::List(_) | ScalarValue::LargeList(_)), _) => {
             let rows = ScalarValue::convert_array_to_scalar_vec(&scalar.to_array()?)?;
             let row = rows.into_iter().next().flatten();
-            row.map(|values| values.into_iter().map(|v| Expr::Literal(v, None)).collect())
+            // Each element keeps its list field's metadata: an engine's tag on the element type (a `text` that
+            // must compare as text) is all a literal carries of it once the list is gone.
+            let metadata = match scalar.data_type() {
+                DataType::List(f) | DataType::LargeList(f) if !f.metadata().is_empty() => {
+                    Some(FieldMetadata::from(f.metadata()))
+                }
+                _ => None,
+            };
+            row.map(|values| {
+                values
+                    .into_iter()
+                    .map(|v| Expr::Literal(v, metadata.clone()))
+                    .collect()
+            })
         }
         Expr::ScalarFunction(ScalarFunction { func, args }) if func == &make_array_udf() => {
             Some(args.clone())
