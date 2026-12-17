@@ -21,7 +21,8 @@ use pgwire::api::Type;
 /// float8 is float8, `id = $1` declared numeric compares numerics, and an
 /// INSERT's value declared numeric is cast to its column. Every use takes the
 /// declared type, whatever DataFusion inferred from another operand, except for
-/// text, varchar and bpchar, and jsonb: those take it only where no use of the
+/// text, varchar and bpchar, their arrays text[] and varchar[], and jsonb: those
+/// take it only where no use of the
 /// parameter is typed (`Null`, which DataFusion gives two compared parameters,
 /// being no type). Text declared for a number's or a date's use (pgJDBC's
 /// setString declares varchar) is so read as that type's input, where
@@ -47,7 +48,15 @@ pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<
         .filter_map(|(i, t)| {
             let t = t.as_ref()?;
             let id = format!("${}", i + 1);
-            let kept = matches!(*t, Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::JSONB);
+            let kept = matches!(
+                *t,
+                Type::TEXT
+                    | Type::VARCHAR
+                    | Type::BPCHAR
+                    | Type::JSONB
+                    | Type::TEXT_ARRAY
+                    | Type::VARCHAR_ARRAY
+            );
             if kept && !untyped(&id) {
                 return None;
             }

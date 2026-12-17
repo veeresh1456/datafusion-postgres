@@ -160,6 +160,37 @@ fn numeric_scalar(
     })
 }
 
+/// A binary array (array_send's form: its dimension count, a flag, the element
+/// oid, then each dimension's length and lower bound) whose elements, each at
+/// least its 4-byte length, need more bytes than the message holds fails with
+/// 22P03 before its decoder sizes a vector by the header's count, as
+/// PostgreSQL's array_recv refuses it ("insufficient data left in message").
+fn array_fits(raw: &[u8]) -> PgWireResult<()> {
+    let word = |i: usize| {
+        let b = raw.get(4 * i..4 * i + 4)?;
+        Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let fits = || -> Option<bool> {
+        let dims = usize::try_from(word(0)?).ok()?;
+        let header = 12usize.checked_add(dims.checked_mul(8)?)?;
+        let mut elements = 1u64;
+        for d in 0..dims {
+            let length = u64::try_from(word(3 + 2 * d)?).ok()?;
+            elements = elements.checked_mul(length)?;
+        }
+        let left = raw.len().checked_sub(header)? as u64;
+        Some(dims == 0 || elements.checked_mul(4)? <= left)
+    };
+    match fits() {
+        Some(true) => Ok(()),
+        _ => Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_owned(),
+            "22P03".to_owned(),
+            "insufficient data left in message".to_owned(),
+        )))),
+    }
+}
+
 /// A bound array as a list of `element`'s scalars, a NULL array as a NULL list.
 fn listed<T>(
     values: Option<Vec<Option<T>>>,
@@ -697,6 +728,12 @@ where
                 .and_then(|f| f.clone()),
             inferenced_type,
         )?;
+        if let (postgres_types::Kind::Array(_), Some(Some(raw))) =
+            (pg_type.kind(), portal.parameters.get(i))
+            && portal.parameter_format.is_binary(i)
+        {
+            array_fits(raw)?;
+        }
         // enumerate all supported parameter types and deserialize the
         // type to ScalarValue, with data coercion when server-inferred
         // types are available
@@ -1190,6 +1227,7 @@ mod tests {
 
     use crate::datatypes::df::deserialize_parameters;
     use datafusion::arrow::datatypes::Date32Type;
+    use pgwire::error::PgWireError;
 
     fn encode_param<T: ToSql + Sync>(value: &T, pg_type: &Type) -> Bytes {
         let mut buf = BytesMut::new();
@@ -1299,6 +1337,45 @@ mod tests {
         );
         let portal = text_portal("{\"2026-12-17 10:00:00.000005\"}", Type::TIMESTAMP_ARRAY);
         assert_eq!(get_result(&portal, None), list(&[micros], t));
+    }
+
+    /// Why: one Bind of an array header claiming 2^31 - 1 elements (24 bytes
+    /// with its length word) fails with 22P03 before anything is sized by the count (it would reserve
+    /// tens of GiB and abort the node), for every array type decoded.
+    #[test]
+    fn an_array_header_past_its_message_fails_with_22p03() {
+        let mut header = BytesMut::new();
+        for word in [1i32, 0, 20, i32::MAX, 1] {
+            header.extend_from_slice(&word.to_be_bytes());
+        }
+        let header = header.freeze();
+        for pg_type in [
+            Type::INT8_ARRAY,
+            Type::INT4_ARRAY,
+            Type::FLOAT8_ARRAY,
+            Type::BOOL_ARRAY,
+            Type::TEXT_ARRAY,
+            Type::NUMERIC_ARRAY,
+            Type::DATE_ARRAY,
+            Type::TIMESTAMP_ARRAY,
+        ] {
+            let bind = Bind::new(
+                None,
+                None,
+                vec![FORMAT_CODE_BINARY],
+                vec![Some(header.clone())],
+                vec![],
+            );
+            let stmt = StoredStatement::new("id".into(), "s", vec![Some(pg_type.clone())]);
+            let portal = Portal::try_new(&bind, Arc::new(stmt)).unwrap();
+            let Err(PgWireError::UserError(e)) = deserialize_parameters(&portal, &[None]) else {
+                panic!("{pg_type}: expected 22P03");
+            };
+            assert_eq!(e.code, "22P03", "{pg_type}");
+        }
+        let portal = make_portal(&vec![Some(7i64)], Type::INT8_ARRAY);
+        let int8 = [ScalarValue::Int64(Some(7))];
+        assert_eq!(get_result(&portal, None), list(&int8, DataType::Int64));
     }
 
     /// Why: a declared array parameter is typed as a list of its element's
