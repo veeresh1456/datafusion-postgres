@@ -80,27 +80,25 @@ impl ScalarUDFImpl for ArrayEqAnyUDF {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args
-            .args
-            .iter()
-            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let rows = if scalar { 1 } else { args.number_rows };
         let [array, x] = take_function_args(ARRAY_EQ_ANY, &args.args)?;
-        let (array, x) = (array.to_array(rows)?, x.to_array(rows)?);
+        let (array, x) = (array.clone(), x.clone());
+        let scalar = matches!(
+            (&array, &x),
+            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+        );
+        let rows = if scalar { 1 } else { args.number_rows };
+        // Each argument as it came, so a scalar x keeps array_has's vectorized
+        // scalar path.
         let has = array_has_udf()
             .invoke_with_args(ScalarFunctionArgs {
-                args: vec![
-                    ColumnarValue::Array(Arc::clone(&array)),
-                    ColumnarValue::Array(x.clone()),
-                ],
-                number_rows: rows,
+                args: vec![array.clone(), x.clone()],
                 ..args
             })?
             .to_array(rows)?;
         let Some(has) = has.as_boolean_opt() else {
             return exec_err!("array_has returned {}, not a boolean", has.data_type());
         };
-        let result = eq_any(&array, &x, has)?;
+        let result = eq_any(&array, &x, has, rows)?;
         Ok(if scalar {
             ColumnarValue::Scalar(ScalarValue::try_from_array(&result, 0)?)
         } else {
@@ -127,44 +125,79 @@ fn elements(array: &Expr) -> Result<Option<Vec<Expr>>> {
 
 /// PostgreSQL's result from `array_has`'s: true where it matched; else false
 /// for an empty array, NULL for a NULL array, a NULL `x` or a NULL element.
-fn eq_any(array: &ArrayRef, x: &ArrayRef, has: &BooleanArray) -> Result<ArrayRef> {
-    let rows = array.len();
+fn eq_any(
+    array: &ColumnarValue,
+    x: &ColumnarValue,
+    has: &BooleanArray,
+    rows: usize,
+) -> Result<ArrayRef> {
     let matched = match has.nulls() {
         Some(n) => has.values() & n.inner(),
         None => has.values().clone(),
     };
-    if array.data_type().is_null() {
-        return Ok(Arc::new(BooleanArray::new_null(rows)));
-    }
-    let (empty, null_element) = match array.data_type() {
-        DataType::List(_) => shape(array.as_list::<i32>()),
-        DataType::LargeList(_) => shape(array.as_list::<i64>()),
-        t => return exec_err!("{ARRAY_EQ_ANY} takes an array, not {t}"),
+    let (present, empty, null_element) = match array {
+        ColumnarValue::Array(a) => shape(a)?,
+        // One row, which every row shares.
+        ColumnarValue::Scalar(s) => {
+            let (present, empty, null_element) = shape(&s.to_array_of_size(1)?)?;
+            let spread = |b: BooleanBuffer| {
+                if b.value(0) {
+                    BooleanBuffer::new_set(rows)
+                } else {
+                    BooleanBuffer::new_unset(rows)
+                }
+            };
+            (spread(present), spread(empty), spread(null_element))
+        }
     };
-    let present = |a: &dyn Array| match a.logical_nulls() {
-        Some(n) => n.into_inner(),
-        None => BooleanBuffer::new_set(rows),
+    let x_present = match x {
+        ColumnarValue::Array(a) => match a.logical_nulls() {
+            Some(n) => n.into_inner(),
+            None => BooleanBuffer::new_set(rows),
+        },
+        ColumnarValue::Scalar(s) if s.is_null() => BooleanBuffer::new_unset(rows),
+        ColumnarValue::Scalar(_) => BooleanBuffer::new_set(rows),
     };
-    let decided = &(&matched | &empty) | &(&present(x.as_ref()) & &!&null_element);
-    let valid = &present(array.as_ref()) & &decided;
+    let decided = &(&matched | &empty) | &(&x_present & &!&null_element);
+    let valid = &present & &decided;
     Ok(Arc::new(BooleanArray::new(
         matched,
         Some(NullBuffer::new(valid)),
     )))
 }
 
-/// For each row of `lists`: whether it is empty, and whether it holds a NULL.
-fn shape<O: OffsetSizeTrait>(
+/// For each row of an array argument: whether it is present, whether it is
+/// empty, and whether it holds a NULL element.
+fn shape(array: &ArrayRef) -> Result<(BooleanBuffer, BooleanBuffer, BooleanBuffer)> {
+    let rows = array.len();
+    let present = match array.logical_nulls() {
+        Some(n) => n.into_inner(),
+        None => BooleanBuffer::new_set(rows),
+    };
+    let (empty, null_element) = match array.data_type() {
+        DataType::Null => (BooleanBuffer::new_set(rows), BooleanBuffer::new_unset(rows)),
+        DataType::List(_) => list_shape(array.as_list::<i32>()),
+        DataType::LargeList(_) => list_shape(array.as_list::<i64>()),
+        t => return exec_err!("{ARRAY_EQ_ANY} takes an array, not {t}"),
+    };
+    Ok((present, empty, null_element))
+}
+
+fn list_shape<O: OffsetSizeTrait>(
     lists: &datafusion::arrow::array::GenericListArray<O>,
 ) -> (BooleanBuffer, BooleanBuffer) {
     let offsets = lists.value_offsets();
     let range = |i: usize| (offsets[i].as_usize(), offsets[i + 1].as_usize());
     let empty = BooleanBuffer::collect_bool(lists.len(), |i| range(i).0 == range(i).1);
     let null_element = match lists.values().logical_nulls() {
-        Some(nulls) => BooleanBuffer::collect_bool(lists.len(), |i| {
-            let (start, end) = range(i);
-            nulls.slice(start, end - start).null_count() > 0
-        }),
+        // The set bits of the row's range, counted in place.
+        Some(nulls) => {
+            let (bits, offset) = (nulls.inner().inner(), nulls.offset());
+            BooleanBuffer::collect_bool(lists.len(), |i| {
+                let (start, end) = range(i);
+                bits.count_set_bits_offset(offset + start, end - start) < end - start
+            })
+        }
         None => BooleanBuffer::new_unset(lists.len()),
     };
     (empty, null_element)
@@ -200,16 +233,15 @@ mod tests {
         Arc::new(builder.finish())
     }
 
-    fn invoke(array: ArrayRef, x: Vec<Option<i64>>) -> Vec<Option<bool>> {
-        let x: ArrayRef = Arc::new(Int64Array::from(x));
-        let rows = x.len();
+    fn invoke(array: ArrayRef, x: ColumnarValue) -> Vec<Option<bool>> {
+        let rows = array.len();
         let arg_fields = vec![
             Arc::new(Field::new("a", array.data_type().clone(), true)),
             Arc::new(Field::new("x", DataType::Int64, true)),
         ];
         let result = ArrayEqAnyUDF::new()
             .invoke_with_args(ScalarFunctionArgs {
-                args: vec![ColumnarValue::Array(array), ColumnarValue::Array(x)],
+                args: vec![ColumnarValue::Array(array), x],
                 arg_fields,
                 number_rows: rows,
                 return_field: Arc::new(Field::new("r", DataType::Boolean, true)),
@@ -223,10 +255,12 @@ mod tests {
 
     /// Why: `x = ANY (array)` over a column gives PostgreSQL's NULLs, which a
     /// WHERE and NOT read: a NULL row is dropped, where false would be kept
-    /// under NOT.
+    /// under NOT. A sliced batch reads its own rows, and a constant x gives
+    /// the same results as a column of it.
     #[test]
     fn eq_any_gives_postgresql_nulls() {
         let rows = vec![
+            Some(vec![Some(3), None]),    // a row the slice drops
             Some(vec![Some(1), None]),    // 1 = ANY ({1, NULL}): match
             Some(vec![Some(1), None]),    // 3: no match, a NULL element
             Some(vec![Some(1), Some(2)]), // 3: no match
@@ -235,7 +269,9 @@ mod tests {
             Some(vec![]),                 // 3, empty array
             None,                         // NULL array
         ];
+        let array = lists(&rows).slice(1, rows.len() - 1);
         let x = vec![Some(1), Some(3), Some(3), None, None, Some(3), Some(3)];
+        let x = ColumnarValue::Array(Arc::new(Int64Array::from(x)));
         let want = vec![
             Some(true),
             None,
@@ -245,7 +281,23 @@ mod tests {
             Some(false),
             None,
         ];
-        assert_eq!(invoke(lists(&rows), x), want);
+        assert_eq!(invoke(Arc::clone(&array), x), want);
+
+        let three = ColumnarValue::Scalar(ScalarValue::Int64(Some(3)));
+        let want = vec![
+            None,
+            None,
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            None,
+        ];
+        assert_eq!(invoke(Arc::clone(&array), three), want);
+
+        let null = ColumnarValue::Scalar(ScalarValue::Int64(None));
+        let want = vec![None, None, None, None, Some(false), Some(false), None];
+        assert_eq!(invoke(array, null), want);
     }
 
     /// Why: once the array is a literal, `x = ANY` is an IN list, NULL

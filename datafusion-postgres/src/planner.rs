@@ -327,6 +327,7 @@ pub fn ordered_parameter_entries(
 #[cfg(test)]
 mod tests {
     use datafusion::prelude::SessionContext;
+    use datafusion::scalar::ScalarValue;
 
     use super::*;
 
@@ -443,5 +444,66 @@ mod tests {
             plan.get_parameter_types().unwrap()["$1"],
             Some(DataType::Int64)
         );
+    }
+
+    /// `id = ANY ($1)` with an int8[] or a text[] declared (pgJDBC's setArray,
+    /// Npgsql's and psycopg's lists) is typed as a list, so Describe names the
+    /// array, and once bound it is planned as an IN list, NULL element kept,
+    /// which the scan prunes on.
+    #[tokio::test]
+    async fn a_declared_array_binds_and_plans_as_an_in_list() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (id BIGINT, name TEXT)")
+            .await
+            .unwrap();
+        ctx.register_udf(
+            datafusion_pg_catalog::pg_catalog::array_eq_any_udf::create_array_eq_any_udf(),
+        );
+        let parser = datafusion_pg_catalog::sql::PostgresCompatibilityParser::new();
+        let int8 = [ScalarValue::Int64(Some(7)), ScalarValue::Int64(None)];
+        let text = [
+            ScalarValue::Utf8(Some("a".to_owned())),
+            ScalarValue::Utf8(None),
+        ];
+        let cases = [
+            (
+                "SELECT id FROM t WHERE id = ANY($1)",
+                Type::INT8_ARRAY,
+                DataType::Int64,
+                int8,
+            ),
+            (
+                "SELECT id FROM t WHERE name = ANY($1)",
+                Type::TEXT_ARRAY,
+                DataType::Utf8,
+                text,
+            ),
+        ];
+        for (sql, declared, element, values) in cases {
+            let statement = parser.parse(sql).unwrap().remove(0);
+            let statement = datafusion::sql::parser::Statement::Statement(Box::new(statement));
+            let plan = ctx.state().statement_to_plan(statement).await.unwrap();
+            let plan = with_declared_types(plan, &[Some(declared)]).unwrap();
+            let list = DataType::new_list(element.clone(), true);
+            assert_eq!(plan.get_parameter_types().unwrap()["$1"], Some(list));
+
+            let bound = ScalarValue::List(ScalarValue::new_list_nullable(&values, &element));
+            let plan = plan.with_param_values(vec![bound]).unwrap();
+            let optimized = ctx.state().optimize(&plan).unwrap();
+            let mut in_list = None;
+            optimized
+                .apply(|p| {
+                    p.apply_expressions(|e| {
+                        e.apply(|e| {
+                            if let Expr::InList(l) = e {
+                                in_list = Some(l.list.len());
+                            }
+                            Ok(TreeNodeRecursion::Continue)
+                        })
+                    })
+                })
+                .unwrap();
+            assert_eq!(in_list, Some(2), "{sql}: {optimized}");
+        }
     }
 }

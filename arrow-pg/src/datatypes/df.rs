@@ -16,8 +16,6 @@ use pgwire::api::results::QueryResponse;
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
 use pgwire::types::format::FormatOptions;
-use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 
 use super::{arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type};
 
@@ -160,6 +158,101 @@ fn numeric_scalar(
         }
         (None, None) => ScalarValue::Decimal128(None, 38, 0),
     })
+}
+
+/// A bound array as a list of `element`'s scalars, a NULL array as a NULL list.
+fn listed<T>(
+    values: Option<Vec<Option<T>>>,
+    element: impl Fn(Option<T>) -> ScalarValue,
+    t: DataType,
+) -> ScalarValue {
+    match values {
+        Some(values) => {
+            let scalars: Vec<ScalarValue> = values.into_iter().map(element).collect();
+            ScalarValue::List(ScalarValue::new_list_nullable(&scalars, &t))
+        }
+        None => ScalarValue::new_null_list(t, true, 1),
+    }
+}
+
+/// A bound numeric[] exactly, as a bound numeric is (`numeric_scalar`): every
+/// element at the array's widest scale, in a decimal of 38 digits when each
+/// fits there, else of 76; past 76 it is numeric_value_out_of_range (22003).
+fn numeric_list(
+    values: Option<Vec<Option<crate::numeric::NumericParam>>>,
+) -> PgWireResult<ScalarValue> {
+    let Some(values) = values else {
+        return Ok(ScalarValue::new_null_list(
+            DataType::Decimal128(38, 0),
+            true,
+            1,
+        ));
+    };
+    let present = || values.iter().flatten();
+    let scale = present().map(|v| v.scale).max().unwrap_or(0);
+    let int_digits = present()
+        .map(|v| v.digits.len().saturating_sub(usize::from(v.scale)))
+        .max()
+        .unwrap_or(0);
+    let digits = int_digits + usize::from(scale);
+    if digits > 76 {
+        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_owned(),
+            "22003".to_owned(),
+            format!("a numeric[] of {digits} digits at one scale is out of range"),
+        ))));
+    }
+    let unparsed = || invalid_parameter_error("a numeric's digits did not parse");
+    // Its digits at the array's scale, signed.
+    let at_scale = |v: &crate::numeric::NumericParam| {
+        let zeros = "0".repeat(usize::from(scale - v.scale));
+        (v.negative, format!("{}{zeros}", v.digits))
+    };
+    let s = scale as i8;
+    let (t, scalars) = if digits <= 38 {
+        let t = DataType::Decimal128(38, s);
+        let element = |v: &Option<crate::numeric::NumericParam>| -> PgWireResult<ScalarValue> {
+            let m = match v {
+                Some(v) => {
+                    let (negative, m) = at_scale(v);
+                    let m: i128 = m.parse().map_err(|_| unparsed())?;
+                    Some(if negative { -m } else { m })
+                }
+                None => None,
+            };
+            Ok(ScalarValue::Decimal128(m, 38, s))
+        };
+        (
+            t,
+            values
+                .iter()
+                .map(element)
+                .collect::<PgWireResult<Vec<_>>>()?,
+        )
+    } else {
+        let t = DataType::Decimal256(76, s);
+        let element = |v: &Option<crate::numeric::NumericParam>| -> PgWireResult<ScalarValue> {
+            let m = match v {
+                Some(v) => {
+                    let (negative, m) = at_scale(v);
+                    let m = i256::from_string(&m).ok_or_else(unparsed)?;
+                    Some(if negative { m.wrapping_neg() } else { m })
+                }
+                None => None,
+            };
+            Ok(ScalarValue::Decimal256(m, 76, s))
+        };
+        (
+            t,
+            values
+                .iter()
+                .map(element)
+                .collect::<PgWireResult<Vec<_>>>()?,
+        )
+    };
+    Ok(ScalarValue::List(ScalarValue::new_list_nullable(
+        &scalars, &t,
+    )))
 }
 
 /// A numeric past the 76 digits a bound decimal holds as PostgreSQL's
@@ -986,121 +1079,27 @@ where
                 }
             }
             Type::NUMERIC_ARRAY => {
-                let value = portal.parameter::<Vec<Option<Decimal>>>(i, &pg_type)?;
-                match value {
-                    Some(values) => match inferenced_type {
-                        Some(DataType::List(field)) => match field.data_type() {
-                            DataType::Decimal128(p, s) => {
-                                let scalar_values: Vec<ScalarValue> = values
-                                    .into_iter()
-                                    .map(|n| {
-                                        ScalarValue::Decimal128(
-                                            n.map(|mut n| {
-                                                n.rescale(*s as u32);
-                                                n.mantissa()
-                                            }),
-                                            *p,
-                                            *s,
-                                        )
-                                    })
-                                    .collect();
-                                deserialized_params.push(ScalarValue::List(
-                                    ScalarValue::new_list_nullable(
-                                        &scalar_values,
-                                        &DataType::Decimal128(*p, *s),
-                                    ),
-                                ));
-                            }
-                            DataType::UInt64 => {
-                                let scalar_values: Vec<ScalarValue> = values
-                                    .into_iter()
-                                    .map(|n| ScalarValue::UInt64(n.and_then(|n| n.to_u64())))
-                                    .collect();
-                                deserialized_params.push(ScalarValue::List(
-                                    ScalarValue::new_list_nullable(
-                                        &scalar_values,
-                                        &DataType::UInt64,
-                                    ),
-                                ));
-                            }
-                            DataType::Float64 => {
-                                let scalar_values: Vec<ScalarValue> = values
-                                    .into_iter()
-                                    .map(|n| ScalarValue::Float64(n.and_then(|n| n.to_f64())))
-                                    .collect();
-                                deserialized_params.push(ScalarValue::List(
-                                    ScalarValue::new_list_nullable(
-                                        &scalar_values,
-                                        &DataType::Float64,
-                                    ),
-                                ));
-                            }
-                            DataType::Float32 => {
-                                let scalar_values: Vec<ScalarValue> = values
-                                    .into_iter()
-                                    .map(|n| ScalarValue::Float32(n.and_then(|n| n.to_f32())))
-                                    .collect();
-                                deserialized_params.push(ScalarValue::List(
-                                    ScalarValue::new_list_nullable(
-                                        &scalar_values,
-                                        &DataType::Float32,
-                                    ),
-                                ));
-                            }
-                            other => {
-                                let scalar_values: Vec<ScalarValue> = values
-                                    .into_iter()
-                                    .map(|n| {
-                                        ScalarValue::Decimal128(
-                                            n.map(|mut n| {
-                                                n.rescale(0);
-                                                n.mantissa()
-                                            }),
-                                            38,
-                                            0,
-                                        )
-                                    })
-                                    .collect();
-                                deserialized_params.push(ScalarValue::List(
-                                    ScalarValue::new_list_nullable(&scalar_values, other),
-                                ));
-                            }
-                        },
-                        _ => {
-                            let scalar_values: Vec<ScalarValue> = values
-                                .into_iter()
-                                .map(|n| match n {
-                                    None => ScalarValue::Decimal128(None, 0, 0),
-                                    Some(v) => {
-                                        let precision = match v.mantissa() {
-                                            0 => 1,
-                                            m => (m.abs() as f64).log10().floor() as u8 + 1,
-                                        };
-                                        let scale = v.scale() as i8;
-                                        ScalarValue::Decimal128(
-                                            Some(v.mantissa()),
-                                            precision,
-                                            scale,
-                                        )
-                                    }
-                                })
-                                .collect();
-                            deserialized_params.push(ScalarValue::List(
-                                ScalarValue::new_list_nullable(
-                                    &scalar_values,
-                                    &DataType::Decimal128(38, 0),
-                                ),
-                            ));
-                        }
-                    },
-                    None => {
-                        deserialized_params.push(ScalarValue::new_null_list(
-                            DataType::Decimal128(38, 0),
-                            true,
-                            1,
-                        ));
-                    }
-                }
+                let value = portal
+                    .parameter::<Vec<Option<crate::numeric::NumericParam>>>(i, &pg_type)
+                    .map_err(numeric_range)?;
+                deserialized_params.push(numeric_list(value)?);
+            }
+            Type::DATE_ARRAY => {
+                let value = portal.parameter::<Vec<Option<NaiveDate>>>(i, &pg_type)?;
+                let days =
+                    |d: Option<NaiveDate>| ScalarValue::Date32(d.map(Date32Type::from_naive_date));
+                deserialized_params.push(listed(value, days, DataType::Date32));
+            }
+            Type::TIMESTAMP_ARRAY => {
+                let value = portal.parameter::<Vec<Option<NaiveDateTime>>>(i, &pg_type)?;
+                let micros = |t: Option<NaiveDateTime>| {
+                    ScalarValue::TimestampMicrosecond(
+                        t.map(|t| t.and_utc().timestamp_micros()),
+                        None,
+                    )
+                };
+                let t = DataType::Timestamp(TimeUnit::Microsecond, None);
+                deserialized_params.push(listed(value, micros, t));
             }
             // Advanced types
             Type::MONEY => {
@@ -1181,12 +1180,16 @@ mod tests {
     use pg_interval::Interval;
     use pgwire::{
         api::{portal::Portal, stmt::StoredStatement},
-        messages::{data::FORMAT_CODE_BINARY, extendedquery::Bind},
+        messages::{
+            data::{FORMAT_CODE_BINARY, FORMAT_CODE_TEXT},
+            extendedquery::Bind,
+        },
     };
     use postgres_types::{ToSql, Type};
     use rust_decimal::Decimal;
 
     use crate::datatypes::df::deserialize_parameters;
+    use datafusion::arrow::datatypes::Date32Type;
 
     fn encode_param<T: ToSql + Sync>(value: &T, pg_type: &Type) -> Bytes {
         let mut buf = BytesMut::new();
@@ -1224,6 +1227,99 @@ mod tests {
     fn get_result(portal: &Portal<&'static str>, inferred: Option<&DataType>) -> ScalarValue {
         let result = deserialize_parameters(portal, &[inferred]).unwrap();
         get_scalar(result)
+    }
+
+    fn text_portal(text: &str, pg_type: Type) -> Portal<&'static str> {
+        let data = Bytes::copy_from_slice(text.as_bytes());
+        let bind = Bind::new(None, None, vec![FORMAT_CODE_TEXT], vec![Some(data)], vec![]);
+        let stmt = StoredStatement::new("id".into(), "s", vec![Some(pg_type)]);
+        Portal::try_new(&bind, Arc::new(stmt)).unwrap()
+    }
+
+    fn list(values: &[ScalarValue], t: DataType) -> ScalarValue {
+        ScalarValue::List(ScalarValue::new_list_nullable(values, &t))
+    }
+
+    /// Why: a client binds a list for `= ANY ($1)` (pgJDBC's setArray,
+    /// Npgsql's and psycopg's lists), in binary or text; NULL elements, an
+    /// empty array and a NULL one arrive as such, and a numeric[] exactly, at
+    /// its widest scale (no element rounded).
+    #[test]
+    fn bound_arrays_keep_their_elements() {
+        let int8 = [ScalarValue::Int64(Some(7)), ScalarValue::Int64(None)];
+        let portal = make_portal(&vec![Some(7i64), None], Type::INT8_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&int8, DataType::Int64));
+        let portal = text_portal("{7,NULL}", Type::INT8_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&int8, DataType::Int64));
+        let portal = make_portal(&Vec::<i64>::new(), Type::INT8_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&[], DataType::Int64));
+        let portal = make_null_portal(Type::INT8_ARRAY);
+        let null = ScalarValue::new_null_list(DataType::Int64, true, 1);
+        assert_eq!(get_result(&portal, None), null);
+
+        let text = [
+            ScalarValue::Utf8(Some("a b".to_owned())),
+            ScalarValue::Utf8(None),
+        ];
+        let portal = make_portal(&vec![Some("a b"), None], Type::TEXT_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&text, DataType::Utf8));
+        let portal = text_portal("{\"a b\",NULL}", Type::TEXT_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&text, DataType::Utf8));
+
+        let numeric = [
+            ScalarValue::Decimal128(Some(15), 38, 1),
+            ScalarValue::Decimal128(Some(-200), 38, 1),
+            ScalarValue::Decimal128(None, 38, 1),
+        ];
+        let want = list(&numeric, DataType::Decimal128(38, 1));
+        let declared = DataType::new_list(DataType::Decimal128(38, 0), true);
+        let portal = text_portal("{1.5,-20,NULL}", Type::NUMERIC_ARRAY);
+        assert_eq!(get_result(&portal, Some(&declared)), want);
+        let values = vec![Some(Decimal::new(15, 1)), Some(Decimal::new(-20, 0)), None];
+        let portal = make_portal(&values, Type::NUMERIC_ARRAY);
+        assert_eq!(get_result(&portal, Some(&declared)), want);
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let days = [
+            ScalarValue::Date32(Some(Date32Type::from_naive_date(day))),
+            ScalarValue::Date32(None),
+        ];
+        let portal = make_portal(&vec![Some(day), None], Type::DATE_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&days, DataType::Date32));
+        let portal = text_portal("{2026-12-17,NULL}", Type::DATE_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&days, DataType::Date32));
+
+        let at = day.and_hms_micro_opt(10, 0, 0, 5).unwrap();
+        let micros = ScalarValue::TimestampMicrosecond(Some(at.and_utc().timestamp_micros()), None);
+        let t = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let portal = make_portal(&vec![Some(at)], Type::TIMESTAMP_ARRAY);
+        assert_eq!(
+            get_result(&portal, None),
+            list(&[micros.clone()], t.clone())
+        );
+        let portal = text_portal("{\"2026-12-17 10:00:00.000005\"}", Type::TIMESTAMP_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&[micros], t));
+    }
+
+    /// Why: a declared array parameter is typed as a list of its element's
+    /// declared type, so `id = ANY ($1)` binds; timestamptz[] is not declared.
+    #[test]
+    fn declared_arrays_are_lists() {
+        use crate::datatypes::declared_param_type;
+        let list = |t| Some(DataType::new_list(t, true));
+        assert_eq!(
+            declared_param_type(&Type::INT8_ARRAY),
+            list(DataType::Int64)
+        );
+        assert_eq!(
+            declared_param_type(&Type::VARCHAR_ARRAY),
+            list(DataType::Utf8)
+        );
+        assert_eq!(
+            declared_param_type(&Type::NUMERIC_ARRAY),
+            list(DataType::Decimal128(38, 0))
+        );
+        assert_eq!(declared_param_type(&Type::TIMESTAMPTZ_ARRAY), None);
     }
 
     // -- Basic types --

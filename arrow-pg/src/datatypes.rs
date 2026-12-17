@@ -146,9 +146,28 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
 /// the type its value decodes to at Bind: the scalar types with one such type
 /// (jsonb: an unshredded Variant, whose bound value is its text, read as jsonb
 /// input by the server; numeric: a decimal of the widest precision, a bound
-/// value keeping its own precision and scale). `None` for the rest
-/// (timestamptz, uuid, arrays, ...), which keep the type the plan infers.
+/// value keeping its own precision and scale), and the arrays of the bool,
+/// integer, float, text, varchar, numeric, date and timestamp types, as lists of
+/// their element types (`id = ANY ($1)` with an int8[] declared, as pgJDBC's
+/// setArray, Npgsql and psycopg bind a list). `None` for the rest
+/// (timestamptz, uuid, ...), which keep the type the plan infers.
 pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
+    let element = match *pg_type {
+        Type::BOOL_ARRAY => Some(Type::BOOL),
+        Type::INT2_ARRAY => Some(Type::INT2),
+        Type::INT4_ARRAY => Some(Type::INT4),
+        Type::INT8_ARRAY => Some(Type::INT8),
+        Type::FLOAT4_ARRAY => Some(Type::FLOAT4),
+        Type::FLOAT8_ARRAY => Some(Type::FLOAT8),
+        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => Some(Type::TEXT),
+        Type::NUMERIC_ARRAY => Some(Type::NUMERIC),
+        Type::DATE_ARRAY => Some(Type::DATE),
+        Type::TIMESTAMP_ARRAY => Some(Type::TIMESTAMP),
+        _ => None,
+    };
+    if let Some(element) = element {
+        return declared_param_type(&element).map(|t| DataType::new_list(t, true));
+    }
     Some(match *pg_type {
         Type::NUMERIC => DataType::Decimal128(38, 0),
         Type::BOOL => DataType::Boolean,
