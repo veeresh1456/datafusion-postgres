@@ -17,10 +17,11 @@ use postgres_types::{FromSql, Type};
 /// The digits a Decimal256 holds.
 pub const MAX_DIGITS: usize = 76;
 
-/// PostgreSQL's bound on a text numeric's exponent (numeric.c
-/// `set_var_from_str`: `exponent >= INT_MAX / 2 || exponent <= -(INT_MAX / 2)`
-/// is "value overflows numeric format", 22003).
-const MAX_EXPONENT: i64 = (i32::MAX / 2) as i64;
+/// PostgreSQL 17's bound on a text numeric's exponent: numeric.c
+/// `set_var_from_str` (REL_17_STABLE numeric.c:7183) fails with "value
+/// overflows numeric format" (22003) once `exponent > PG_INT32_MAX / 2`, on the
+/// exponent's magnitude, so ±1073741823 is accepted.
+const MAX_EXPONENT: u64 = (i32::MAX / 2) as u64;
 
 /// A numeric: its sign, the digits of its unscaled value without leading
 /// zeros ("0" for zero), and its scale (the digits after the point).
@@ -39,14 +40,26 @@ impl NumericParam {
     }
 }
 
-/// A numeric past what a Decimal256 holds: PostgreSQL's
-/// numeric_value_out_of_range (22003).
+/// A numeric past what a Decimal256 holds, or an exponent past PostgreSQL's:
+/// numeric_value_out_of_range (22003), with its message.
 #[derive(Debug)]
 pub struct NumericRange(String);
 
+impl NumericRange {
+    fn digits(value: &str) -> BoxError {
+        Box::new(NumericRange(format!(
+            "numeric parameter {value} is past 76 digits"
+        )))
+    }
+
+    fn exponent() -> BoxError {
+        Box::new(NumericRange("value overflows numeric format".to_owned()))
+    }
+}
+
 impl fmt::Display for NumericRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "numeric parameter {} is past 76 digits", self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -80,7 +93,7 @@ fn normalized(negative: bool, int: &str, frac: &str) -> Result<NumericParam, Box
     let digits = format!("{int}{frac}");
     let significant = digits.trim_start_matches('0');
     if significant.len() > MAX_DIGITS || frac.len() > MAX_DIGITS {
-        return Err(Box::new(NumericRange(format!("{int}.{frac}"))));
+        return Err(NumericRange::digits(&format!("{int}.{frac}")));
     }
     let digits = match significant {
         "" => "0".to_owned(),
@@ -139,15 +152,27 @@ impl<'a> FromSql<'a> for NumericParam {
     }
 }
 
+/// `s` without its underscores, which PostgreSQL 17's numeric_in allows only
+/// between two digits (`1_000.5`, `1e1_0`); None for one elsewhere.
+fn without_underscores(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let digit = |i: Option<usize>| i.and_then(|i| b.get(i)).is_some_and(u8::is_ascii_digit);
+    let placed =
+        (0..b.len()).all(|i| b[i] != b'_' || (digit(i.checked_sub(1)) && digit(Some(i + 1))));
+    placed.then(|| s.replace('_', ""))
+}
+
 impl<'a> FromSqlText<'a> for NumericParam {
-    /// numeric_in's form: an optional sign, digits with an optional point, and
-    /// an optional exponent.
+    /// numeric_in's form: optional spaces, an optional sign, digits with an
+    /// optional point, and an optional exponent, underscores between digits.
     fn from_sql_text(
         _ty: &Type,
         input: &'a [u8],
         _options: &FormatOptions,
     ) -> Result<Self, BoxError> {
-        let text = std::str::from_utf8(input)?.trim();
+        // C's isspace, which numeric_in skips: no other Unicode space.
+        let text = std::str::from_utf8(input)?
+            .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'));
         let invalid =
             || -> BoxError { format!("invalid input syntax for type numeric: \"{text}\"").into() };
         let (negative, unsigned) = match text.strip_prefix('-') {
@@ -158,28 +183,33 @@ impl<'a> FromSqlText<'a> for NumericParam {
             Some((n, e)) => (n, Some(e)),
             None => (unsigned, None),
         };
-        let (int, frac) = number.split_once('.').unwrap_or((number, ""));
+        let number = without_underscores(number).ok_or_else(invalid)?;
+        let (int, frac) = number.split_once('.').unwrap_or((number.as_str(), ""));
         let ascii = int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit());
         if !ascii || (int.is_empty() && frac.is_empty()) {
             return Err(invalid());
         }
-        let exponent = match exponent.map(str::parse::<i64>) {
+        let exponent = match exponent {
             None => 0,
-            Some(Ok(e)) if e.unsigned_abs() < MAX_EXPONENT.unsigned_abs() => e,
-            Some(Ok(_)) => return Err(Box::new(NumericRange(text.to_owned()))),
-            Some(Err(e))
-                if matches!(
-                    e.kind(),
-                    IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
-                ) =>
-            {
-                return Err(Box::new(NumericRange(text.to_owned())));
-            }
-            Some(Err(_)) => return Err(invalid()),
+            Some(e) => match without_underscores(e).ok_or_else(invalid)?.parse::<i64>() {
+                Ok(e) if e.unsigned_abs() <= MAX_EXPONENT => e,
+                Ok(_) => return Err(NumericRange::exponent()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
+                    ) =>
+                {
+                    return Err(NumericRange::exponent());
+                }
+                Err(_) => return Err(invalid()),
+            },
         };
         let digits = format!("{int}{frac}");
         if digits.bytes().all(|b| b == b'0') {
-            return normalized(negative, "0", "");
+            // A zero keeps its scale, as numeric_in's dscale (`0.00` is 0.00).
+            let scale = (i64::try_from(frac.len())? - exponent).clamp(0, MAX_DIGITS as i64);
+            return normalized(negative, "", &"0".repeat(usize::try_from(scale)?));
         }
         // The point's place among the digits, after the exponent moves it.
         let point = i64::try_from(int.len())? + exponent;
@@ -187,7 +217,7 @@ impl<'a> FromSqlText<'a> for NumericParam {
         // Past 76 places either way the value can't fit: refused before the
         // zeros are written out.
         if point > len + MAX_DIGITS as i64 || point < -(MAX_DIGITS as i64) {
-            return Err(Box::new(NumericRange(text.to_owned())));
+            return Err(NumericRange::digits(text));
         }
         if point <= 0 {
             let frac = "0".repeat(usize::try_from(-point)?) + &digits;
@@ -272,5 +302,18 @@ mod tests {
             assert!(text(invalid).is_err(), "{invalid}");
         }
         assert_eq!(text("0e5000").unwrap(), n(0, 0));
+        // A zero keeps its scale; underscores between digits; C's spaces only
+        assert_eq!(text("0.00").unwrap(), n(0, 2));
+        assert_eq!(text("-0.0").unwrap(), n(0, 1));
+        assert_eq!(text("0.00e1").unwrap(), n(0, 1));
+        assert_eq!(text("1_000.5").unwrap(), n(10005, 1));
+        assert_eq!(text("1e1_0").unwrap(), n(10i128.pow(10), 0));
+        assert_eq!(text(" \t2.5\n").unwrap(), n(25, 1));
+        assert_eq!(text("0e1073741823").unwrap(), n(0, 0));
+        for invalid in ["_1", "1_", "1__0", "1_.5", "1._5", "1e_1", "\u{a0}1"] {
+            assert!(text(invalid).is_err(), "{invalid}");
+        }
+        let e = text("1e1073741824").unwrap_err();
+        assert!(e.downcast_ref::<NumericRange>().is_some());
     }
 }

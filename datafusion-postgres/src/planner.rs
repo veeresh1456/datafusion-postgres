@@ -73,7 +73,15 @@ pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<
     if !matches!(dml.op, WriteOp::Insert(_)) {
         return typed(LogicalPlan::Dml(dml), false);
     }
-    let input = match Arc::unwrap_or_clone(Arc::clone(&dml.input)) {
+    let DmlStatement {
+        table_name,
+        target,
+        op,
+        input,
+        output_schema,
+    } = dml;
+    // The input moved out of the statement, so it is unwrapped, not cloned.
+    let input = match Arc::unwrap_or_clone(input) {
         LogicalPlan::Projection(p) if matches!(p.input.as_ref(), LogicalPlan::Values(_)) => {
             let values = typed(Arc::unwrap_or_clone(p.input), true)?;
             let projection = Projection::try_new(p.expr, Arc::new(values))?;
@@ -83,8 +91,11 @@ pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<
         input => typed(input, false)?,
     };
     Ok(LogicalPlan::Dml(DmlStatement {
+        table_name,
+        target,
+        op,
         input: Arc::new(input),
-        ..dml
+        output_schema,
     }))
 }
 

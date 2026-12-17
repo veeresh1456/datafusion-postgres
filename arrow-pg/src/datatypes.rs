@@ -20,6 +20,16 @@ use crate::row_encoder::RowEncoder;
 #[cfg(feature = "datafusion")]
 pub mod df;
 
+/// A result numeric of more than 38 digits: numeric_value_out_of_range
+/// (22003), where PostgreSQL returns it; it is refused, not sent rounded.
+fn decimal256_result() -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".to_owned(),
+        "22003".to_owned(),
+        "numeric value out of range: a result of more than 38 digits".to_owned(),
+    )))
+}
+
 pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
     let datatype = match arrow_type {
         DataType::Null => Type::UNKNOWN,
@@ -46,6 +56,9 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
         DataType::Float16 | DataType::Float32 => Type::FLOAT4,
         DataType::Float64 => Type::FLOAT8,
         DataType::Decimal128(_, _) => Type::NUMERIC,
+        // A bound numeric of more than 38 digits (arrow-pg's `numeric`) that
+        // reaches a result: its output is a Decimal128's.
+        DataType::Decimal256(_, _) => return Err(decimal256_result()),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Type::TEXT,
         DataType::List(field)
         | DataType::FixedSizeList(field, _)
@@ -64,6 +77,7 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
             DataType::Int32 | DataType::UInt16 => Type::INT4_ARRAY,
             DataType::Int64 | DataType::UInt32 => Type::INT8_ARRAY,
             DataType::UInt64 | DataType::Decimal128(_, _) => Type::NUMERIC_ARRAY,
+            DataType::Decimal256(_, _) => return Err(decimal256_result()),
             DataType::Timestamp(_, tz) => {
                 if tz.is_some() {
                     Type::TIMESTAMPTZ_ARRAY
