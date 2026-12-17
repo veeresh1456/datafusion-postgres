@@ -9,9 +9,10 @@
 //! Once the array is a literal (an `ARRAY[..]` or a bound parameter), it
 //! simplifies to `x IN (e1, e2, ..)`, whose result is the same, NULL elements
 //! included, so the scan prunes on it and the IN list's own evaluation runs.
-//! Its arguments are typed as `array_has`'s are (`Signature::array_and_element`:
-//! the union of `x`'s and the elements' types), so the IN list compares in that
-//! type too, as PostgreSQL resolves `bpchar = ANY (text[])` as text = text.
+//! Its arguments are cast to the union of `x`'s and the elements' types (the
+//! one `Signature::array_and_element` finds, which itself casts no decimal to
+//! another), so the IN list compares in that type too, as PostgreSQL resolves
+//! `bpchar = ANY (text[])` as text = text.
 
 use std::sync::Arc;
 
@@ -138,8 +139,9 @@ fn elements(array: &Expr) -> Result<Option<Vec<Expr>>> {
         Expr::Literal(scalar @ (ScalarValue::List(_) | ScalarValue::LargeList(_)), _) => {
             let rows = ScalarValue::convert_array_to_scalar_vec(&scalar.to_array()?)?;
             let row = rows.into_iter().next().flatten();
-            // Each element keeps its list field's metadata: an engine's tag on the element type (a `text` that
-            // must compare as text) is all a literal carries of it once the list is gone.
+            // Each element keeps its list field's metadata: an engine's tag on
+            // the element type (a `text` that must compare as text) is all a
+            // literal carries of it once the list is gone.
             let metadata = match scalar.data_type() {
                 DataType::List(f) | DataType::LargeList(f) if !f.metadata().is_empty() => {
                     Some(FieldMetadata::from(f.metadata()))

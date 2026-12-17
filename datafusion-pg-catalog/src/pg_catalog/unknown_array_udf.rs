@@ -6,11 +6,12 @@
 //! Its coercion casts the text to a list of `x`'s type (text for an untyped
 //! NULL `x`); the engine's array input reads that cast's text as PostgreSQL's
 //! `array_in` does. A decimal `x`'s elements are typed wider than `x`, at 20
-//! places where x's integer digits leave room: PostgreSQL resolves it as a
-//! `numeric[]` without a typmod, so `price = ANY ('{1.234}')` is false for a
-//! numeric(10,2) price, where reading the elements at `x`'s scale would round
-//! them to a match. Once its argument is planned, the call is that argument:
-//! it simplifies away, and run as it is it returns it unchanged.
+//! places (x's own if more) where x's integer digits leave room in 38:
+//! PostgreSQL resolves it as a `numeric[]` without a typmod, so
+//! `price = ANY ('{1.234}')` is false for a numeric(10,2) price, where reading
+//! the elements at `x`'s scale would round them to a match. Once its argument
+//! is planned, the call is that argument: it simplifies away, and run as it is
+//! it returns it unchanged.
 
 use std::sync::Arc;
 
@@ -91,17 +92,13 @@ impl ScalarUDFImpl for UnknownArrayUDF {
 }
 
 /// The element type of a decimal(p, s) x's array text: 20 places, the
-/// engine's for a numeric without a typmod (x's own if more, to 38), and x's
-/// integer digits, so comparing x with the elements never casts x narrower:
-/// a Decimal256 where the two together pass 38 digits (numeric(38,2)).
+/// engine's for a numeric without a typmod, but no more than leave x's integer
+/// digits room in 38, so comparing x with the elements never casts x
+/// narrower; never fewer than x's own places, never past 38.
 fn wide(p: i16, s: i8) -> DataType {
-    let places = i16::from(s).clamp(20, 38);
-    let digits = p - i16::from(s) + places;
-    let scale = i8::try_from(places).unwrap_or(20);
-    match digits <= 38 {
-        true => DataType::Decimal128(38, scale),
-        false => DataType::Decimal256(u8::try_from(digits.clamp(38, 76)).unwrap_or(76), scale),
-    }
+    let whole = p - i16::from(s);
+    let places = (38 - whole).min(20).max(i16::from(s)).clamp(0, 38);
+    DataType::Decimal128(38, i8::try_from(places).unwrap_or(20))
 }
 
 /// Create the `unknown_array` UDF.
