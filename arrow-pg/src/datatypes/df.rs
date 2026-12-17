@@ -139,45 +139,33 @@ where
 /// A bound numeric as a decimal of its own precision and scale; a NULL of the
 /// inferred type.
 fn numeric_scalar(
-    value: Option<Decimal>,
+    value: Option<crate::numeric::NumericParam>,
     inferred: Option<&DataType>,
 ) -> PgWireResult<ScalarValue> {
-    let Some(v) = value else {
-        return Ok(match inferred {
-            Some(t) => ScalarValue::try_from(t).map_err(|e| PgWireError::ApiError(Box::new(e)))?,
-            None => ScalarValue::Decimal128(None, 38, 0),
-        });
-    };
-    let digits = v
-        .mantissa()
-        .unsigned_abs()
-        .checked_ilog10()
-        .map_or(1, |l| l + 1);
-    let scale = v.scale();
-    let precision = digits.max(scale).max(1) as u8;
-    Ok(ScalarValue::Decimal128(
-        Some(v.mantissa()),
-        precision,
-        scale as i8,
-    ))
+    Ok(match (value, inferred) {
+        (Some(v), _) => ScalarValue::Decimal128(Some(v.mantissa), v.precision(), v.scale as i8),
+        (None, Some(t)) => {
+            ScalarValue::try_from(t).map_err(|e| PgWireError::ApiError(Box::new(e)))?
+        }
+        (None, None) => ScalarValue::Decimal128(None, 38, 0),
+    })
 }
 
-/// A numeric past what a bound decimal holds (28 digits) as PostgreSQL's
-/// numeric_value_out_of_range, the code its assignment to any narrower type
-/// gives, rather than a parse error.
+/// A numeric past the 38 digits a bound decimal holds as PostgreSQL's
+/// numeric_value_out_of_range, rather than a parse error.
 fn numeric_range(e: PgWireError) -> PgWireError {
-    let PgWireError::FailedToParseParameter(source) = &e else {
-        return e;
-    };
-    match source.downcast_ref::<rust_decimal::Error>() {
-        Some(
-            rust_decimal::Error::ExceedsMaximumPossibleValue
-            | rust_decimal::Error::LessThanMinimumPossibleValue,
-        ) => PgWireError::UserError(Box::new(ErrorInfo::new(
-            "ERROR".to_owned(),
-            "22003".to_owned(),
-            "numeric parameter out of range".to_owned(),
-        ))),
+    match &e {
+        PgWireError::FailedToParseParameter(source)
+            if source
+                .downcast_ref::<crate::numeric::NumericRange>()
+                .is_some() =>
+        {
+            PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                "22003".to_owned(),
+                source.to_string(),
+            )))
+        }
         _ => e,
     }
 }
@@ -691,12 +679,12 @@ where
                 }
             }
             Type::NUMERIC => {
-                // At its own precision and scale whatever the plan inferred, so
-                // the plan's coercion compares or casts it as PostgreSQL's
-                // numeric is: a rescale or an integer conversion here would
-                // round or truncate it.
+                // Exactly, at its own precision and scale whatever the plan
+                // inferred, so the plan's coercion compares or casts it as
+                // PostgreSQL's numeric is: a rescale or an integer conversion
+                // here would round or truncate it.
                 let value = portal
-                    .parameter::<Decimal>(i, &pg_type)
+                    .parameter::<crate::numeric::NumericParam>(i, &pg_type)
                     .map_err(numeric_range)?;
                 deserialized_params.push(numeric_scalar(value, inferenced_type)?);
             }

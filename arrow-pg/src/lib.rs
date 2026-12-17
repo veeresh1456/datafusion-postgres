@@ -10,6 +10,7 @@ mod error;
 pub mod geo_encoder;
 pub mod jsonb;
 pub mod list_encoder;
+pub mod numeric;
 pub mod row_encoder;
 pub mod struct_encoder;
 

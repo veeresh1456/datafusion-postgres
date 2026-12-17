@@ -3,9 +3,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, plan_datafusion_err};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::Placeholder;
-use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, Values};
+use datafusion::logical_expr::expr::{Cast, Placeholder};
+use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
+use datafusion::logical_expr::{
+    ExprSchemable, Limit, LogicalPlan, LogicalPlanBuilder, Union, Values,
+};
+use datafusion::optimizer::analyzer::type_coercion::coerce_union_schema;
 use datafusion::prelude::Expr;
 use pgwire::api::Type;
 
@@ -17,12 +22,14 @@ use pgwire::api::Type;
 /// declared type, whatever DataFusion inferred from another operand, except for
 /// text, varchar and bpchar, and jsonb: those take it only where no use of the
 /// parameter is typed (`Null`, which DataFusion gives two compared parameters,
-/// being no type), as PostgreSQL reads text declared for a number's or a date's
-/// column as that type's input (pgJDBC's setString), and DataFusion can't
+/// being no type). Text declared for a number's or a date's use (pgJDBC's
+/// setString declares varchar) is so read as that type's input, where
+/// PostgreSQL refuses it (42883, 42804) unless the type is unspecified: a
+/// difference kept for drivers that declare every value text. DataFusion can't
 /// compare jsonb with text. A declared 0 or `unknown` is unspecified, as in
 /// PostgreSQL. Every node above a typed parameter takes the new type, as
 /// DataFusion's binding of values does (`LogicalPlan::replace_params_with_values`),
-/// so Describe names it.
+/// a UNION's too, so Describe names it.
 pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<LogicalPlan> {
     // Uses typed apart (a conflict) count as typed; Describe reports the conflict.
     let fields = plan.get_parameter_fields().ok();
@@ -69,11 +76,57 @@ pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<
     .map(|t| t.data)
 }
 
-/// `plan` with its schema recomputed from its expressions, a VALUES' too, as
-/// DataFusion's `update_schema_data_type` does when it binds values.
+/// `plan` with its schema recomputed from its expressions, as DataFusion's
+/// `update_schema_data_type` does when it binds values: a VALUES' column takes
+/// its rows' common type and keeps its field's metadata (an INSERT's column's,
+/// which a placeholder row carries and a literal row doesn't), a UNION its
+/// inputs' common types (as the analyzer coerces it), and a LIMIT or OFFSET
+/// parameter declared a numeric or a float is cast to bigint, as PostgreSQL
+/// assigns it (rounding).
 fn schema_updated(plan: LogicalPlan) -> Result<LogicalPlan> {
     match plan {
-        LogicalPlan::Values(Values { values, .. }) => LogicalPlanBuilder::values(values)?.build(),
+        LogicalPlan::Values(Values { values, schema }) => {
+            let empty = DFSchema::empty();
+            let mut fields = Vec::with_capacity(schema.fields().len());
+            for (j, field) in schema.fields().iter().enumerate() {
+                let types = values
+                    .iter()
+                    .filter_map(|row| row.get(j).map(|e| e.get_type(&empty)))
+                    .filter(|t| !t.as_ref().is_ok_and(DataType::is_null))
+                    .collect::<Result<Vec<_>>>()?;
+                let t = match types.is_empty() {
+                    true => field.data_type().clone(),
+                    false => type_union_resolution(&types).ok_or_else(|| {
+                        plan_datafusion_err!("Inconsistent data type across values list column {j}")
+                    })?,
+                };
+                fields.push(field.as_ref().clone().with_data_type(t));
+            }
+            let schema =
+                DFSchema::from_unqualified_fields(fields.into(), schema.metadata().clone())?;
+            LogicalPlanBuilder::values_with_schema(values, &Arc::new(schema))?.build()
+        }
+        LogicalPlan::Union(Union { inputs, .. }) => {
+            let schema = Arc::new(coerce_union_schema(&inputs)?);
+            Ok(LogicalPlan::Union(Union { inputs, schema }))
+        }
+        LogicalPlan::Limit(Limit { skip, fetch, input }) => {
+            let row_count = |e: Option<Box<Expr>>| {
+                e.map(|e| {
+                    let cast = matches!(e.as_ref(), Expr::Placeholder(Placeholder { field: Some(f), .. })
+                        if !f.data_type().is_integer() && !f.data_type().is_null());
+                    match cast {
+                        true => Box::new(Expr::Cast(Cast::new(e, DataType::Int64))),
+                        false => e,
+                    }
+                })
+            };
+            Ok(LogicalPlan::Limit(Limit {
+                skip: row_count(skip),
+                fetch: row_count(fetch),
+                input,
+            }))
+        }
         plan => plan.recompute_schema(),
     }
 }
@@ -230,8 +283,43 @@ mod tests {
     async fn planned(sql: &str, types: &[Option<Type>]) -> LogicalPlan {
         let ctx = SessionContext::new();
         ctx.sql("CREATE TABLE t (id BIGINT)").await.unwrap();
+        // A column whose field carries metadata, as a server's varchar(n) does.
+        let name = Field::new("name", DataType::Utf8, true).with_metadata(HashMap::from([(
+            "pg.type".to_owned(),
+            "varchar(20)".to_owned(),
+        )]));
+        let id = Field::new("id", DataType::Int64, true);
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![id, name]));
+        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![]]).unwrap();
+        ctx.register_table("m", Arc::new(table)).unwrap();
         let plan = ctx.state().create_logical_plan(sql).await.unwrap();
         with_declared_types(plan, types).unwrap()
+    }
+
+    /// A multi-row VALUES mixing a parameter typed from a column that carries
+    /// metadata and a literal keeps planning, the column's metadata kept; a
+    /// UNION of declared parameters is described with their type.
+    #[tokio::test]
+    async fn values_and_unions_take_declared_types() {
+        let sql = "INSERT INTO m (id, name) VALUES ($1, $2), (9, 'x')";
+        let plan = planned(sql, &[Some(Type::INT8), Some(Type::TEXT)]).await;
+        let LogicalPlan::Dml(dml) = &plan else {
+            panic!("an INSERT plans as a Dml");
+        };
+        let values = dml.input.inputs()[0];
+        assert_eq!(
+            values
+                .schema()
+                .field(1)
+                .metadata()
+                .get("pg.type")
+                .map(String::as_str),
+            Some("varchar(20)")
+        );
+
+        let types = [Some(Type::FLOAT8), Some(Type::FLOAT8)];
+        let plan = planned("SELECT $1 UNION ALL SELECT $2", &types).await;
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Float64);
     }
 
     /// Planned from SQL, as Parse plans it. Two compared parameters, which
