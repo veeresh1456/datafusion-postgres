@@ -12,8 +12,6 @@ use datafusion::sql::sqlparser::ast::CastKind;
 use datafusion::sql::sqlparser::ast::DataType;
 use datafusion::sql::sqlparser::ast::Expr;
 use datafusion::sql::sqlparser::ast::Function;
-use datafusion::sql::sqlparser::ast::FunctionArg;
-use datafusion::sql::sqlparser::ast::FunctionArgExpr;
 use datafusion::sql::sqlparser::ast::FunctionArgumentList;
 use datafusion::sql::sqlparser::ast::FunctionArguments;
 use datafusion::sql::sqlparser::ast::Ident;
@@ -299,30 +297,23 @@ impl SqlStatementRewriteRule for ResolveUnqualifiedIdentifier {
     }
 }
 
-/// Rewrite the Postgres `ANY`/`ALL` quantified comparison operators over
-/// arrays into DataFusion's `array_contains` function.
+/// Rewrite the Postgres `ANY`/`ALL` quantified comparison operators into the
+/// forms DataFusion plans with PostgreSQL's three-valued result.
 ///
-/// Postgres `x <op> ANY (arr)` / `x <op> ALL (arr)` have no direct DataFusion
-/// equivalent, so this rule lowers the two cases that map cleanly onto
-/// membership:
+/// Over a subquery, `x = ANY (SELECT ...)` is written `x IN (SELECT ...)` and
+/// `x <> ALL (SELECT ...)` `x NOT IN (SELECT ...)`, which SQL defines as the
+/// same, NULLs included: DataFusion plans them as a semi join and a null-aware
+/// anti join, as PostgreSQL plans an ANY sublink. Every other operator over a
+/// subquery stays a set comparison (DataFusion's SetComparison).
 ///
-/// * `x =  ANY(arr)`  -> `array_contains(arr, x)`  (x equals some element)
-/// * `x <> ALL(arr)`  -> `NOT array_contains(arr, x)` (x differs from every
-///   element, i.e. is not a member)
-///
-/// A subquery operand (`x = ANY (SELECT ...)`) is left to DataFusion, which
-/// plans every operator over it as a set comparison.
-///
-/// The other two combinations are **not** handled, because `array_contains`
-/// only expresses membership, not universal quantification:
-///
-/// * `x <> ANY(arr)` (x differs from *some* element) is true for essentially
-///   every non-empty array and has no faithful lowering to membership.
-/// * `x =  ALL(arr)` (x equals *every* element) needs "all elements are x",
-///   which membership cannot express without an additional length/count check.
-///
-/// These are left untouched; if a client query uses them, DataFusion reports
-/// the unsupported operator rather than silently producing wrong results.
+/// Over an array, `x <op> ALL (arr)` is left to DataFusion's `plan_all_op`,
+/// which is NULL-aware: a NULL array or left side gives NULL, an empty array
+/// true, an element that decides gives false, and otherwise a NULL element
+/// gives NULL. `x <op> ANY (arr)` is written `NOT (x <negated op> ALL (arr))`,
+/// SQL's own equivalence, because DataFusion's `plan_any_op` lowers `= ANY` to
+/// `array_has`, which gives false where an unmatched NULL element should give
+/// NULL (`3 = ANY (ARRAY[1, NULL])`). The comparison operators =, <>, <, <=, >
+/// and >= are handled; the others are left untouched.
 ///
 /// # String-literal array form
 ///
@@ -341,8 +332,10 @@ pub struct RewriteArrayAnyAllOperation;
 struct RewriteArrayAnyAllOperationVisitor;
 
 impl RewriteArrayAnyAllOperationVisitor {
-    fn any_to_array_contains(&self, left: &Expr, right: &Expr) -> Expr {
-        let array = if let Expr::Value(ValueWithSpan {
+    /// `right` as an array: a string literal `'{a, b}'` parsed into
+    /// `ARRAY['a', 'b']`, anything else as it is.
+    fn array_operand(right: &Expr) -> Expr {
+        if let Expr::Value(ValueWithSpan {
             value: Value::SingleQuotedString(array_literal),
             ..
         }) = right
@@ -370,25 +363,7 @@ impl RewriteArrayAnyAllOperationVisitor {
             }
         } else {
             right.clone()
-        };
-
-        Expr::Function(Function {
-            name: ObjectName::from(vec![Ident::new("array_contains")]),
-            args: FunctionArguments::List(FunctionArgumentList {
-                args: vec![
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(array)),
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(left.clone())),
-                ],
-                duplicate_treatment: None,
-                clauses: vec![],
-            }),
-            uses_odbc_syntax: false,
-            parameters: FunctionArguments::None,
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: vec![],
-        })
+        }
     }
 }
 
@@ -396,56 +371,66 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        // A subquery operand (`x = ANY (SELECT ...)`) is no array: DataFusion
-        // plans it as a set comparison, with SQL's three-valued result, for
-        // every operator. Lowered to `array_contains`, it would be a scalar
-        // subquery taken for an array.
-        if let Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } = expr
-            && matches!(right.as_ref(), Expr::Subquery(_))
-        {
-            return ControlFlow::Continue(());
-        }
-        match expr {
+        let in_subquery = |left: &Expr, subquery: &Query, negated: bool| Expr::InSubquery {
+            expr: Box::new(left.clone()),
+            subquery: Box::new(subquery.clone()),
+            negated,
+        };
+        let rewritten = match expr {
             Expr::AnyOp {
                 left,
                 compare_op,
                 right,
                 ..
-            } => match compare_op {
-                BinaryOperator::Eq => {
-                    *expr = self.any_to_array_contains(left.as_ref(), right.as_ref());
-                }
-                BinaryOperator::NotEq => {
-                    // x <> ANY(arr): true if x differs from SOME element. That
-                    // is true for almost every non-empty array and cannot be
-                    // lowered to `array_contains`; leave it for DataFusion to
-                    // report as unsupported.
-                }
-                _ => {}
+            } => match right.as_ref() {
+                Expr::Subquery(q) => (*compare_op == BinaryOperator::Eq)
+                    .then(|| in_subquery(left.as_ref(), q.as_ref(), false)),
+                array => negated(compare_op).map(|op| Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    expr: Box::new(Expr::Nested(Box::new(Expr::AllOp {
+                        left: left.clone(),
+                        compare_op: op,
+                        right: Box::new(RewriteArrayAnyAllOperationVisitor::array_operand(array)),
+                    }))),
+                }),
             },
             Expr::AllOp {
                 left,
                 compare_op,
                 right,
-            } => match compare_op {
-                BinaryOperator::Eq => {
-                    // x = ALL(arr): true if EVERY element equals x. Membership
-                    // alone cannot express this; leave it for DataFusion to
-                    // report as unsupported.
+            } => match right.as_ref() {
+                Expr::Subquery(q) => (*compare_op == BinaryOperator::NotEq)
+                    .then(|| in_subquery(left.as_ref(), q.as_ref(), true)),
+                array => {
+                    let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array);
+                    (operand != *array).then(|| Expr::AllOp {
+                        left: left.clone(),
+                        compare_op: compare_op.clone(),
+                        right: Box::new(operand),
+                    })
                 }
-                BinaryOperator::NotEq => {
-                    *expr = Expr::UnaryOp {
-                        op: UnaryOperator::Not,
-                        expr: Box::new(self.any_to_array_contains(left.as_ref(), right.as_ref())),
-                    }
-                }
-                _ => {}
             },
-            _ => {}
+            _ => None,
+        };
+        if let Some(rewritten) = rewritten {
+            *expr = rewritten;
         }
-
         ControlFlow::Continue(())
     }
+}
+
+/// The comparison operator that is `op`'s negation, so `x op ANY (arr)` is
+/// `NOT (x negated ALL (arr))`; None for any other operator.
+fn negated(op: &BinaryOperator) -> Option<BinaryOperator> {
+    Some(match op {
+        BinaryOperator::Eq => BinaryOperator::NotEq,
+        BinaryOperator::NotEq => BinaryOperator::Eq,
+        BinaryOperator::Lt => BinaryOperator::GtEq,
+        BinaryOperator::LtEq => BinaryOperator::Gt,
+        BinaryOperator::Gt => BinaryOperator::LtEq,
+        BinaryOperator::GtEq => BinaryOperator::Lt,
+        _ => return None,
+    })
 }
 
 impl SqlStatementRewriteRule for RewriteArrayAnyAllOperation {
@@ -1210,36 +1195,65 @@ mod tests {
         let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
             vec![Arc::new(RewriteArrayAnyAllOperation)];
 
+        // Over an array, ANY is NOT ALL of the negated operator, which
+        // DataFusion plans NULL-aware; ALL is DataFusion's own.
         assert_rewrite!(
             &rules,
             "SELECT a = ANY(current_schemas(true))",
-            "SELECT array_contains(current_schemas(true), a)"
+            "SELECT NOT (a <> ALL(current_schemas(true)))"
         );
 
         assert_rewrite!(
             &rules,
             "SELECT a <> ALL(current_schemas(true))",
-            "SELECT NOT array_contains(current_schemas(true), a)"
+            "SELECT a <> ALL(current_schemas(true))"
         );
 
         assert_rewrite!(
             &rules,
             "SELECT a = ANY('{r, l, e}')",
-            "SELECT array_contains(ARRAY['r', 'l', 'e'], a)"
+            "SELECT NOT (a <> ALL(ARRAY['r', 'l', 'e']))"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a <> ALL('{r, l}')",
+            "SELECT a <> ALL(ARRAY['r', 'l'])"
         );
 
         assert_rewrite!(
             &rules,
             "SELECT a FROM tbl WHERE a = ANY(current_schemas(true))",
-            "SELECT a FROM tbl WHERE array_contains(current_schemas(true), a)"
+            "SELECT a FROM tbl WHERE NOT (a <> ALL(current_schemas(true)))"
         );
 
-        // A subquery operand is left to DataFusion's set comparison, with
-        // every operator and quantifier.
+        for (any, all) in [
+            ("=", "<>"),
+            ("<>", "="),
+            ("<", ">="),
+            ("<=", ">"),
+            (">", "<="),
+            (">=", "<"),
+        ] {
+            for quantifier in ["ANY", "SOME"] {
+                let sql = format!("SELECT a {any} {quantifier}(ARRAY[1, NULL])");
+                let want = format!("SELECT NOT (a {all} ALL(ARRAY[1, NULL]))");
+                assert_rewrite!(&rules, sql.as_str(), want.as_str());
+            }
+        }
+
+        // Over a subquery, = ANY is IN and <> ALL is NOT IN; every other
+        // operator stays a set comparison.
+        let subquery = "(SELECT b FROM t2)";
         for op in ["=", "<>", "<", ">", "<=", ">="] {
             for quantifier in ["ANY", "SOME", "ALL"] {
-                let sql = format!("SELECT a FROM tbl WHERE a {op} {quantifier}(SELECT b FROM t2)");
-                assert_rewrite!(&rules, sql.as_str(), sql.as_str());
+                let sql = format!("SELECT a FROM tbl WHERE a {op} {quantifier}{subquery}");
+                let want = match (op, quantifier) {
+                    ("=", "ANY" | "SOME") => format!("SELECT a FROM tbl WHERE a IN {subquery}"),
+                    ("<>", "ALL") => format!("SELECT a FROM tbl WHERE a NOT IN {subquery}"),
+                    _ => sql.clone(),
+                };
+                assert_rewrite!(&rules, sql.as_str(), want.as_str());
             }
         }
     }
