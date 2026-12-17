@@ -310,6 +310,9 @@ impl SqlStatementRewriteRule for ResolveUnqualifiedIdentifier {
 /// * `x <> ALL(arr)`  -> `NOT array_contains(arr, x)` (x differs from every
 ///   element, i.e. is not a member)
 ///
+/// A subquery operand (`x = ANY (SELECT ...)`) is left to DataFusion, which
+/// plans every operator over it as a set comparison.
+///
 /// The other two combinations are **not** handled, because `array_contains`
 /// only expresses membership, not universal quantification:
 ///
@@ -393,6 +396,15 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        // A subquery operand (`x = ANY (SELECT ...)`) is no array: DataFusion
+        // plans it as a set comparison, with SQL's three-valued result, for
+        // every operator. Lowered to `array_contains`, it would be a scalar
+        // subquery taken for an array.
+        if let Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } = expr
+            && matches!(right.as_ref(), Expr::Subquery(_))
+        {
+            return ControlFlow::Continue(());
+        }
         match expr {
             Expr::AnyOp {
                 left,
@@ -1221,6 +1233,15 @@ mod tests {
             "SELECT a FROM tbl WHERE a = ANY(current_schemas(true))",
             "SELECT a FROM tbl WHERE array_contains(current_schemas(true), a)"
         );
+
+        // A subquery operand is left to DataFusion's set comparison, with
+        // every operator and quantifier.
+        for op in ["=", "<>", "<", ">", "<=", ">="] {
+            for quantifier in ["ANY", "SOME", "ALL"] {
+                let sql = format!("SELECT a FROM tbl WHERE a {op} {quantifier}(SELECT b FROM t2)");
+                assert_rewrite!(&rules, sql.as_str(), sql.as_str());
+            }
+        }
     }
 
     #[test]
