@@ -306,11 +306,13 @@ impl SqlStatementRewriteRule for ResolveUnqualifiedIdentifier {
 /// anti join, as PostgreSQL plans an ANY sublink. Every other operator over a
 /// subquery stays a set comparison (DataFusion's SetComparison).
 ///
-/// Over an array, `x <op> ALL (arr)` is left to DataFusion's `plan_all_op`,
-/// which is NULL-aware: a NULL array or left side gives NULL, an empty array
-/// true, an element that decides gives false, and otherwise a NULL element
-/// gives NULL. `x <op> ANY (arr)` is written `NOT (x <negated op> ALL (arr))`,
-/// SQL's own equivalence, because DataFusion's `plan_any_op` lowers `= ANY` to
+/// Over an array written out, `x = ANY (ARRAY[a, b])` is written `x IN (a, b)`
+/// and `x <> ALL (ARRAY[a, b])` `x NOT IN (a, b)`. Over any other array,
+/// `x <op> ALL (arr)` is left to DataFusion's `plan_all_op`, which is
+/// NULL-aware: a NULL array gives NULL, an empty array true, a NULL left side
+/// NULL, an element that decides false, and otherwise a NULL element NULL.
+/// `x <op> ANY (arr)` is written `NOT (x <negated op> ALL (arr))`, SQL's own
+/// equivalence, because DataFusion's `plan_any_op` lowers `= ANY` to
 /// `array_has`, which gives false where an unmatched NULL element should give
 /// NULL (`3 = ANY (ARRAY[1, NULL])`). The comparison operators =, <>, <, <=, >
 /// and >= are handled; the others are left untouched.
@@ -385,14 +387,20 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
             } => match right.as_ref() {
                 Expr::Subquery(q) => (*compare_op == BinaryOperator::Eq)
                     .then(|| in_subquery(left.as_ref(), q.as_ref(), false)),
-                array => negated(compare_op).map(|op| Expr::UnaryOp {
-                    op: UnaryOperator::Not,
-                    expr: Box::new(Expr::Nested(Box::new(Expr::AllOp {
-                        left: left.clone(),
-                        compare_op: op,
-                        right: Box::new(RewriteArrayAnyAllOperationVisitor::array_operand(array)),
-                    }))),
-                }),
+                array => {
+                    let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array);
+                    match (compare_op, listed(&operand)) {
+                        (BinaryOperator::Eq, Some(list)) => Some(in_list(left, list, false)),
+                        _ => negated(compare_op).map(|op| Expr::UnaryOp {
+                            op: UnaryOperator::Not,
+                            expr: Box::new(Expr::Nested(Box::new(Expr::AllOp {
+                                left: left.clone(),
+                                compare_op: op,
+                                right: Box::new(operand),
+                            }))),
+                        }),
+                    }
+                }
             },
             Expr::AllOp {
                 left,
@@ -403,11 +411,14 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
                     .then(|| in_subquery(left.as_ref(), q.as_ref(), true)),
                 array => {
                     let operand = RewriteArrayAnyAllOperationVisitor::array_operand(array);
-                    (operand != *array).then(|| Expr::AllOp {
-                        left: left.clone(),
-                        compare_op: compare_op.clone(),
-                        right: Box::new(operand),
-                    })
+                    match (compare_op, listed(&operand)) {
+                        (BinaryOperator::NotEq, Some(list)) => Some(in_list(left, list, true)),
+                        _ => (operand != *array).then(|| Expr::AllOp {
+                            left: left.clone(),
+                            compare_op: compare_op.clone(),
+                            right: Box::new(operand),
+                        }),
+                    }
                 }
             },
             _ => None,
@@ -416,6 +427,25 @@ impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
             *expr = rewritten;
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// The elements of an `ARRAY[..]` written out, if it has any: `x = ANY` of them
+/// is `x IN` them and `x <> ALL` is `x NOT IN`, as PostgreSQL itself plans
+/// `x IN (..)` as `x = ANY (ARRAY[..])`. DataFusion's IN list is NULL-aware and
+/// keeps its fast path and the scan's pruning, which `x <> ALL`'s CASE would not.
+fn listed(array: &Expr) -> Option<&[Expr]> {
+    match array {
+        Expr::Array(Array { elem, .. }) if !elem.is_empty() => Some(elem),
+        _ => None,
+    }
+}
+
+fn in_list(left: &Expr, list: &[Expr], negated: bool) -> Expr {
+    Expr::InList {
+        expr: Box::new(left.clone()),
+        list: list.to_vec(),
+        negated,
     }
 }
 
@@ -1209,16 +1239,35 @@ mod tests {
             "SELECT a <> ALL(current_schemas(true))"
         );
 
+        // An array written out is an IN list.
         assert_rewrite!(
             &rules,
             "SELECT a = ANY('{r, l, e}')",
-            "SELECT NOT (a <> ALL(ARRAY['r', 'l', 'e']))"
+            "SELECT a IN ('r', 'l', 'e')"
         );
 
         assert_rewrite!(
             &rules,
             "SELECT a <> ALL('{r, l}')",
-            "SELECT a <> ALL(ARRAY['r', 'l'])"
+            "SELECT a NOT IN ('r', 'l')"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a = ANY(ARRAY[1, NULL]), a <> ALL(ARRAY[1, NULL])",
+            "SELECT a IN (1, NULL), a NOT IN (1, NULL)"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a = ANY(ARRAY[]), a <> ALL(ARRAY[])",
+            "SELECT NOT (a <> ALL(ARRAY[])), a <> ALL(ARRAY[])"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a < ANY('{r, l}'), a >= ALL('{r, l}')",
+            "SELECT NOT (a >= ALL(ARRAY['r', 'l'])), a >= ALL(ARRAY['r', 'l'])"
         );
 
         assert_rewrite!(
@@ -1236,8 +1285,8 @@ mod tests {
             (">=", "<"),
         ] {
             for quantifier in ["ANY", "SOME"] {
-                let sql = format!("SELECT a {any} {quantifier}(ARRAY[1, NULL])");
-                let want = format!("SELECT NOT (a {all} ALL(ARRAY[1, NULL]))");
+                let sql = format!("SELECT a {any} {quantifier}(b)");
+                let want = format!("SELECT NOT (a {all} ALL(b))");
                 assert_rewrite!(&rules, sql.as_str(), want.as_str());
             }
         }
