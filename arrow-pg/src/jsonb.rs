@@ -286,7 +286,7 @@ mod tests {
         let array: ArrayRef = Arc::new(StructArray::new(
             fields.clone(),
             vec![
-                Arc::new(BinaryViewArray::from(vec![&b"m"[..], &b"m"[..]])),
+                Arc::new(BinaryViewArray::from(vec![&b"m"[..], &b"m"[..]])) as ArrayRef,
                 Arc::new(BinaryViewArray::from(vec![&br#"{"a": 1}"#[..], &b"x"[..]])),
             ],
             Some(vec![true, false].into()),
