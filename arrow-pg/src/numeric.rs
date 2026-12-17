@@ -247,7 +247,8 @@ pub struct NumericOut {
 
 /// A numeric's digits as written, held on the stack: the integer digits and
 /// the zeros after them (a negative arrow scale's), then the fraction's
-/// leading zeros and its digits. No leading zero is in `int`.
+/// leading zeros and its digits. No leading zero is in `int` (a zero at scale
+/// 0 is `0`).
 struct Pieces<'a> {
     int: &'a [u8],
     int_zeros: usize,
@@ -268,9 +269,9 @@ impl Pieces<'_> {
 /// The digits of an i128's magnitude: at most 39.
 const MAX_I128_DIGITS: usize = 39;
 
-/// The most digits a numeric of an i128 and an i8 scale writes, padded to
-/// base-10000 groups: 39 digits and 128 zeros (a scale of -128), or 127
-/// fraction digits, plus 3 each side.
+/// Room for the most digits a numeric of an i128 and an i8 scale writes,
+/// padded to base-10000 groups: at most 168 (39 digits and 128 zeros, a scale
+/// of -128, rounded to groups); 176 for margin.
 const MAX_PADDED: usize = 176;
 
 impl NumericOut {
@@ -475,8 +476,8 @@ mod tests {
         );
         let (_, read) = out_binary(i128::MIN, 38);
         assert_eq!(
-            (read.digits.as_str(), read.scale),
-            ("170141183460469231731687303715884105728", 38)
+            (read.digits.as_str(), read.scale, read.negative),
+            ("170141183460469231731687303715884105728", 38, true)
         );
         // A list's elements
         let list = vec![
