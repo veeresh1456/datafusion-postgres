@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow_schema::IntervalUnit;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit, i256};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ParamValues;
 use datafusion::prelude::*;
@@ -136,14 +136,25 @@ where
     T::try_from(n).map_err(|_| out_of_range_error("FLOAT", n, target))
 }
 
-/// A bound numeric as a decimal of its own precision and scale; a NULL of the
-/// inferred type.
+/// A bound numeric as a decimal of its own precision and scale, a Decimal128
+/// when it fits 38 digits and a Decimal256 past them (as DataFusion types a SQL
+/// literal); a NULL of the inferred type.
 fn numeric_scalar(
     value: Option<crate::numeric::NumericParam>,
     inferred: Option<&DataType>,
 ) -> PgWireResult<ScalarValue> {
+    let unparsed = || invalid_parameter_error("a numeric's digits did not parse");
     Ok(match (value, inferred) {
-        (Some(v), _) => ScalarValue::Decimal128(Some(v.mantissa), v.precision(), v.scale as i8),
+        (Some(v), _) if v.precision() <= 38 => {
+            let m: i128 = v.digits.parse().map_err(|_| unparsed())?;
+            let m = if v.negative { -m } else { m };
+            ScalarValue::Decimal128(Some(m), v.precision(), v.scale as i8)
+        }
+        (Some(v), _) => {
+            let m = i256::from_string(&v.digits).ok_or_else(unparsed)?;
+            let m = if v.negative { m.wrapping_neg() } else { m };
+            ScalarValue::Decimal256(Some(m), v.precision(), v.scale as i8)
+        }
         (None, Some(t)) => {
             ScalarValue::try_from(t).map_err(|e| PgWireError::ApiError(Box::new(e)))?
         }
@@ -151,23 +162,33 @@ fn numeric_scalar(
     })
 }
 
-/// A numeric past the 38 digits a bound decimal holds as PostgreSQL's
-/// numeric_value_out_of_range, rather than a parse error.
+/// A numeric past the 76 digits a bound decimal holds as PostgreSQL's
+/// numeric_value_out_of_range, and a binary one whose digit is not base 10000
+/// as its invalid_binary_representation, rather than a parse error.
 fn numeric_range(e: PgWireError) -> PgWireError {
-    match &e {
-        PgWireError::FailedToParseParameter(source)
+    let code = match &e {
+        PgWireError::FailedToParseParameter(source) => {
             if source
                 .downcast_ref::<crate::numeric::NumericRange>()
-                .is_some() =>
-        {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "22003".to_owned(),
-                source.to_string(),
-            )))
+                .is_some()
+            {
+                "22003"
+            } else if source
+                .downcast_ref::<crate::numeric::NumericBinary>()
+                .is_some()
+            {
+                "22P03"
+            } else {
+                return e;
+            }
         }
-        _ => e,
-    }
+        _ => return e,
+    };
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".to_owned(),
+        code.to_owned(),
+        e.to_string(),
+    )))
 }
 
 fn coerce_float_value(value: Option<f64>, target: &DataType) -> PgWireResult<ScalarValue> {

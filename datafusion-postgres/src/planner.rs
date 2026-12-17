@@ -8,7 +8,8 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Cast, Placeholder};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use datafusion::logical_expr::{
-    ExprSchemable, Limit, LogicalPlan, LogicalPlanBuilder, Union, Values,
+    DmlStatement, ExprSchemable, Limit, LogicalPlan, LogicalPlanBuilder, Projection, Union, Values,
+    WriteOp,
 };
 use datafusion::optimizer::analyzer::type_coercion::coerce_union_schema;
 use datafusion::prelude::Expr;
@@ -57,34 +58,72 @@ pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<
     if declared.is_empty() {
         return Ok(plan);
     }
-    plan.transform_up_with_subqueries(|plan| {
-        plan.map_expressions(|e| {
-            e.transform_up(|e| {
-                Ok(match e {
-                    Expr::Placeholder(p) => match declared.get(&p.id) {
-                        Some(field) => Transformed::yes(Expr::Placeholder(
-                            Placeholder::new_with_field(p.id, Some(Arc::clone(field))),
-                        )),
-                        None => Transformed::no(Expr::Placeholder(p)),
-                    },
-                    e => Transformed::no(e),
-                })
+    let typed = |plan: LogicalPlan, keep: bool| {
+        plan.transform_up_with_subqueries(|p| node_typed(p, &declared, keep))
+            .map(|t| t.data)
+    };
+    // An INSERT's VALUES (under its Projection) keeps each column's type, so every
+    // row is cast to its column as an assignment, as PostgreSQL's
+    // transformInsertStmt coerces each row; a common type of the rows could drop
+    // a row's digits (a float8 row next to a numeric one, an int8 one next to a
+    // float8).
+    let LogicalPlan::Dml(dml) = plan else {
+        return typed(plan, false);
+    };
+    if !matches!(dml.op, WriteOp::Insert(_)) {
+        return typed(LogicalPlan::Dml(dml), false);
+    }
+    let input = match Arc::unwrap_or_clone(Arc::clone(&dml.input)) {
+        LogicalPlan::Projection(p) if matches!(p.input.as_ref(), LogicalPlan::Values(_)) => {
+            let values = typed(Arc::unwrap_or_clone(p.input), true)?;
+            let projection = Projection::try_new(p.expr, Arc::new(values))?;
+            node_typed(LogicalPlan::Projection(projection), &declared, false)?.data
+        }
+        values @ LogicalPlan::Values(_) => typed(values, true)?,
+        input => typed(input, false)?,
+    };
+    Ok(LogicalPlan::Dml(DmlStatement {
+        input: Arc::new(input),
+        ..dml
+    }))
+}
+
+/// `plan` with each parameter of `declared` typed so, and its schema
+/// recomputed (`schema_updated`).
+fn node_typed(
+    plan: LogicalPlan,
+    declared: &HashMap<String, FieldRef>,
+    keep: bool,
+) -> Result<Transformed<LogicalPlan>> {
+    plan.map_expressions(|e| {
+        e.transform_up(|e| {
+            Ok(match e {
+                Expr::Placeholder(p) => match declared.get(&p.id) {
+                    Some(field) => Transformed::yes(Expr::Placeholder(
+                        Placeholder::new_with_field(p.id, Some(Arc::clone(field))),
+                    )),
+                    None => Transformed::no(Expr::Placeholder(p)),
+                },
+                e => Transformed::no(e),
             })
-        })?
-        .map_data(schema_updated)
-    })
-    .map(|t| t.data)
+        })
+    })?
+    .map_data(|plan| schema_updated(plan, keep))
 }
 
 /// `plan` with its schema recomputed from its expressions, as DataFusion's
 /// `update_schema_data_type` does when it binds values: a VALUES' column takes
-/// its rows' common type and keeps its field's metadata (an INSERT's column's,
-/// which a placeholder row carries and a literal row doesn't), a UNION its
+/// its rows' common type (with `keep`, an INSERT's, its own type, the column's)
+/// and keeps its field's metadata (an INSERT's column's, which a placeholder
+/// row carries and a literal row doesn't), each row cast to it, a UNION its
 /// inputs' common types (as the analyzer coerces it), and a LIMIT or OFFSET
 /// parameter declared a numeric or a float is cast to bigint, as PostgreSQL
 /// assigns it (rounding).
-fn schema_updated(plan: LogicalPlan) -> Result<LogicalPlan> {
+fn schema_updated(plan: LogicalPlan, keep: bool) -> Result<LogicalPlan> {
     match plan {
+        LogicalPlan::Values(Values { values, schema }) if keep => {
+            LogicalPlanBuilder::values_with_schema(values, &schema)?.build()
+        }
         LogicalPlan::Values(Values { values, schema }) => {
             let empty = DFSchema::empty();
             let mut fields = Vec::with_capacity(schema.fields().len());
@@ -283,6 +322,9 @@ mod tests {
     async fn planned(sql: &str, types: &[Option<Type>]) -> LogicalPlan {
         let ctx = SessionContext::new();
         ctx.sql("CREATE TABLE t (id BIGINT)").await.unwrap();
+        ctx.sql("CREATE TABLE d (fine DECIMAL(38, 20))")
+            .await
+            .unwrap();
         // A column whose field carries metadata, as a server's varchar(n) does.
         let name = Field::new("name", DataType::Utf8, true).with_metadata(HashMap::from([(
             "pg.type".to_owned(),
@@ -315,6 +357,19 @@ mod tests {
                 .get("pg.type")
                 .map(String::as_str),
             Some("varchar(20)")
+        );
+
+        // An INSERT's rows of different declared types are each cast to the
+        // column, not to a common type of the rows.
+        let types = [Some(Type::FLOAT8), Some(Type::NUMERIC)];
+        let plan = planned("INSERT INTO d VALUES ($1), ($2)", &types).await;
+        let LogicalPlan::Dml(dml) = &plan else {
+            panic!("an INSERT plans as a Dml");
+        };
+        let values = dml.input.inputs()[0];
+        assert_eq!(
+            values.schema().field(0).data_type(),
+            &DataType::Decimal128(38, 20)
         );
 
         let types = [Some(Type::FLOAT8), Some(Type::FLOAT8)];
