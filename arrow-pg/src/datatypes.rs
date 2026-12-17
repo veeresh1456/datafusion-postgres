@@ -96,6 +96,8 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
             }
         },
         DataType::Dictionary(_, value_type) => into_pg_type(value_type.as_ref())?,
+        // An unshredded Parquet Variant is Postgres's jsonb (`jsonb.rs`).
+        DataType::Struct(_) if crate::jsonb::is_variant_type(arrow_type) => Type::JSONB,
         DataType::Struct(fields) => {
             let name: String = fields
                 .iter()
@@ -292,6 +294,10 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
 
     if is_int2vector_field(field) {
         return Ok(Type::INT2_VECTOR);
+    }
+
+    if crate::jsonb::is_jsonb_field(field) {
+        return Ok(Type::JSONB);
     }
 
     // A field tagged `pg.type` = `void` (a function that returns nothing,

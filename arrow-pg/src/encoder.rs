@@ -646,6 +646,11 @@ pub fn encode_value<T: Encoder>(
         return encode_pg_char(encoder, arr, idx, pg_field);
     }
 
+    // A jsonb value is its text, after a version byte in binary (`jsonb.rs`).
+    if pg_field.datatype() == &pgwire::api::Type::JSONB {
+        return crate::jsonb::encode_jsonb(encoder, arr, idx, pg_field);
+    }
+
     // A void value is empty, in text and in binary (void_out, void_send).
     if pg_field.datatype() == &pgwire::api::Type::VOID {
         return encoder.encode_field(&Void, pg_field);

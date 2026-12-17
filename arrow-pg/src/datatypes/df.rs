@@ -767,9 +767,10 @@ where
                 deserialized_params.push(ScalarValue::Utf8(value));
             }
             Type::JSON | Type::JSONB => {
-                let value = portal.parameter::<String>(i, &pg_type)?;
-                // Store JSON as string for now
-                deserialized_params.push(ScalarValue::Utf8(value));
+                // Its text, which the planner reads as json input (String
+                // accepts neither type).
+                let value = portal.parameter::<crate::jsonb::JsonbParam>(i, &pg_type)?;
+                deserialized_params.push(ScalarValue::Utf8(value.map(|v| v.0)));
             }
             Type::INTERVAL => {
                 let value = portal.parameter::<Interval>(i, &pg_type)?;

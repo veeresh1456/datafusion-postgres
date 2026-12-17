@@ -99,6 +99,10 @@ pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
                     {
                         overrides.insert(id.to_string(), ty);
                     }
+                    // jsonb: a Variant, or text its planner reads as jsonb input
+                    if arrow_pg::jsonb::is_jsonb_field(field) {
+                        overrides.insert(id.to_string(), Type::JSONB);
+                    }
                     // pgvector `vector`
                     #[cfg(feature = "pgvector")]
                     if arrow_pg::datatypes::is_pg_vector_field(field) {

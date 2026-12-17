@@ -8,6 +8,7 @@ pub mod encoder;
 mod error;
 #[cfg(feature = "postgis")]
 pub mod geo_encoder;
+pub mod jsonb;
 pub mod list_encoder;
 pub mod row_encoder;
 pub mod struct_encoder;
