@@ -22,9 +22,8 @@ use pgwire::api::Type;
 /// INSERT's value declared numeric is cast to its column. Every use takes the
 /// declared type, whatever DataFusion inferred from another operand, except for
 /// text, varchar and bpchar, their arrays text[] and varchar[], and jsonb: those
-/// take it only where no use of the
-/// parameter is typed (`Null`, which DataFusion gives two compared parameters,
-/// being no type). Text declared for a number's or a date's use (pgJDBC's
+/// take it only where no use of the parameter is typed (`Null`, which
+/// DataFusion gives two compared parameters, being no type). Text declared for a number's or a date's use (pgJDBC's
 /// setString declares varchar) is so read as that type's input, where
 /// PostgreSQL refuses it (42883, 42804) unless the type is unspecified: a
 /// difference kept for drivers that declare every value text. DataFusion can't
