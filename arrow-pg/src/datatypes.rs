@@ -287,6 +287,14 @@ fn pg_string_type(field: &Field) -> Option<(Type, i32)> {
     Some((pg_type, n.map_or(-1, |n| n.saturating_add(4))))
 }
 
+/// Whether `t` is a list whose element is tagged [`PG_TYPE_KEY`] bpchar: the
+/// array a use types an unspecified parameter as against a char(n) column
+/// (`code = ANY ($1)`), which PostgreSQL types as that column's bpchar[].
+pub(crate) fn is_bpchar_list(t: &DataType) -> bool {
+    matches!(t, DataType::List(item)
+        if pg_string_type(item).is_some_and(|(t, _)| t == Type::BPCHAR))
+}
+
 /// A list of int2 tagged [`PG_TYPE_KEY`] = `int2vector` (`pg_index.indkey`):
 /// reported as Postgres's int2vector (OID 22), whose text is its elements
 /// space-separated (`1 2`) and whose binary is an int2 array's.

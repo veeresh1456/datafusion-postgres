@@ -21,7 +21,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use datafusion::arrow::array::{Array, ListArray};
+use datafusion::arrow::array::{Array, ListArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion::scalar::ScalarValue;
 use pg_interval::Interval;
@@ -224,7 +224,31 @@ pub(crate) fn text_value<S>(
             .collect::<PgWireResult<Vec<_>>>()?;
         return numeric_list(Some(elements)).map(Some);
     };
-    coerced((input.value)(text, &target)?, inferred).map(Some)
+    let mut value = (input.value)(text, &target)?;
+    if *pg_type == Type::BPCHAR_ARRAY {
+        value = bpchar_elements(value)?;
+    }
+    coerced(value, inferred).map(Some)
+}
+
+/// A bpchar[]'s text elements without their trailing spaces, which bpchar
+/// ignores, as a bpchar parameter is read ([`text`]): `code = ANY ($1)` with
+/// `{"a  "}` matches a char(n) column's `a`, as PostgreSQL's bpchar[] does.
+pub(crate) fn bpchar_elements(v: ScalarValue) -> PgWireResult<ScalarValue> {
+    let ScalarValue::List(list) = v else {
+        return Ok(v);
+    };
+    let Some(texts) = list.values().as_any().downcast_ref::<StringArray>() else {
+        return Ok(ScalarValue::List(list));
+    };
+    let trimmed: StringArray = texts
+        .iter()
+        .map(|t| t.map(|t| t.trim_end_matches(' ')))
+        .collect();
+    let (field, offsets, _, nulls) = Arc::unwrap_or_clone(list).into_parts();
+    ListArray::try_new(field, offsets, Arc::new(trimmed), nulls)
+        .map(|l| ScalarValue::List(Arc::new(l)))
+        .map_err(|e| user_error("XX000", e.to_string()))
 }
 
 /// A parameter read at its natural type as the plan's type, as the binary

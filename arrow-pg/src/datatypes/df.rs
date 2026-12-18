@@ -623,6 +623,10 @@ where
             && ty != Type::UNKNOWN
         {
             Ok(ty)
+        } else if inferenced_type.is_some_and(super::is_bpchar_list) {
+            // An unspecified array a char(n) column types: its bpchar[], so its
+            // elements are read without their trailing spaces.
+            Ok(Type::BPCHAR_ARRAY)
         } else if let Some(ty) = server_type
             && *ty != Type::UNKNOWN
         {
@@ -955,7 +959,10 @@ where
                     .parameter::<Vec<Option<params::PgText>>>(i, &pg_type)
                     .map_err(params::coded)?;
                 let text = |t: Option<params::PgText>| ScalarValue::Utf8(t.map(|t| t.0));
-                let list = listed(value, text, DataType::Utf8);
+                let mut list = listed(value, text, DataType::Utf8);
+                if pg_type == Type::BPCHAR_ARRAY {
+                    list = params::bpchar_elements(list)?;
+                }
                 deserialized_params.push(params::coerced(list, inferenced_type)?);
             }
             Type::BYTEA_ARRAY => {
@@ -1336,6 +1343,49 @@ mod tests {
             get_result(&portal, None),
             ScalarValue::Utf8(Some("a''b  ".to_owned()))
         );
+    }
+
+    /// Why: psycopg and node-pg send an array unspecified; against a char(n)
+    /// column (`code = ANY ($1)`, typed a bpchar-tagged list) it is that
+    /// column's bpchar[], as in PostgreSQL, so `{"a  "}` matches `a`, in text
+    /// and binary; a declared text[] keeps its spaces (bpchar = text is text).
+    #[test]
+    fn unspecified_bpchar_array_drops_trailing_spaces() {
+        with_stub_input();
+        let tag = [(
+            crate::datatypes::PG_TYPE_KEY.to_owned(),
+            "bpchar".to_owned(),
+        )];
+        let element = datafusion::arrow::datatypes::Field::new_list_field(DataType::Utf8, true);
+        let bpchar = DataType::List(Arc::new(element.with_metadata(tag)));
+        let texts = |v: ScalarValue| {
+            let ScalarValue::List(l) = v else {
+                panic!("expected a list, got {v:?}");
+            };
+            let values = l
+                .values()
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>();
+            values
+                .unwrap()
+                .iter()
+                .map(|t| t.map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let a = vec![Some("a".to_owned()), None];
+        let raw = Some(Bytes::copy_from_slice(b"{\"a  \",NULL}"));
+        let portal = portal_of(vec![raw.clone()], vec![FORMAT_CODE_TEXT], vec![None]);
+        assert_eq!(texts(get_result(&portal, Some(&bpchar))), a);
+        let data = encode_param(&vec![Some("a  "), None], &Type::TEXT_ARRAY);
+        let portal = portal_of(vec![Some(data)], vec![FORMAT_CODE_BINARY], vec![None]);
+        assert_eq!(texts(get_result(&portal, Some(&bpchar))), a);
+        let portal = portal_of(
+            vec![raw],
+            vec![FORMAT_CODE_TEXT],
+            vec![Some(Type::TEXT_ARRAY)],
+        );
+        let kept = vec![Some("a  ".to_owned()), None];
+        assert_eq!(texts(get_result(&portal, Some(&bpchar))), kept);
     }
 
     /// Why: a client binds a list for `= ANY ($1)` (pgJDBC's setArray,
