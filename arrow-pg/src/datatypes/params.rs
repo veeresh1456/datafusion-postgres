@@ -21,8 +21,9 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::array::{Array, ListArray};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion::scalar::ScalarValue;
+use pg_interval::Interval;
 use pgwire::api::Type;
 use pgwire::api::portal::Portal;
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
@@ -31,7 +32,9 @@ use pgwire::types::format::FormatOptions;
 use postgres_types::FromSql;
 
 use super::declared_param_type;
-use super::df::{coerce_float_value, coerce_int_value, numeric_list, numeric_range};
+use super::df::{
+    coerce_float_value, coerce_int_value, coerce_interval_value, numeric_list, numeric_range,
+};
 
 type BoxError = Box<dyn Error + Sync + Send>;
 
@@ -134,9 +137,15 @@ pub(crate) fn text<S>(portal: &Portal<S>, i: usize) -> PgWireResult<Option<Strin
 }
 
 /// The natural Arrow type of a parameter the server's input reads in the text
-/// format; None for one the fork reads (numeric, the text types, jsonb,
-/// interval, uuid, ...).
+/// format; None for one the fork reads (numeric, the text types, jsonb, uuid,
+/// ...). An interval is read so though it is not declared (a use types it).
 fn read_by_input(pg_type: &Type) -> Option<DataType> {
+    let interval = || DataType::Interval(IntervalUnit::MonthDayNano);
+    match *pg_type {
+        Type::INTERVAL => return Some(interval()),
+        Type::INTERVAL_ARRAY => return Some(DataType::new_list(interval(), true)),
+        _ => {}
+    }
     let read = matches!(
         *pg_type,
         Type::BOOL
@@ -230,6 +239,10 @@ pub(crate) fn coerced(v: ScalarValue, inferred: Option<&DataType>) -> PgWireResu
         (ScalarValue::Float32(f), Some(t)) => coerce_float_value(f.map(f64::from), t),
         (ScalarValue::Float64(f), Some(t)) => coerce_float_value(f, t),
         (ScalarValue::TimestampMicrosecond(us, zone), Some(t)) => timestamp_at(us, zone, t),
+        (ScalarValue::IntervalMonthDayNano(Some(i)), Some(t)) => {
+            let us = i.nanoseconds.div_euclid(1000);
+            coerce_interval_value(Some(Interval::new(i.months, i.days, us)), t)
+        }
         (ScalarValue::List(l), Some(t)) => Ok(ScalarValue::List(relisted(l, t)?)),
         (v, _) => Ok(v),
     }
@@ -403,7 +416,7 @@ binary_only!(PgTime);
 /// elements, each at least its 4-byte length, needing more bytes than the
 /// message holds with 22P03, before a decoder sizes a vector by the header's
 /// count. A lower bound other than 1 fails with 0A000: a list keeps none, so
-/// `$1[1]` would read another element.
+/// `$1[1]` would read another element; an empty array takes any.
 pub(crate) fn array_header(raw: &[u8], pg_type: &Type) -> PgWireResult<()> {
     let word = |i: usize| {
         let b = raw.get(4 * i..4 * i + 4)?;
@@ -429,7 +442,8 @@ pub(crate) fn array_header(raw: &[u8], pg_type: &Type) -> PgWireResult<()> {
             ),
         ));
     }
-    let held = || -> Option<bool> {
+    // The element count, when the message holds a length for each.
+    let held = || -> Option<u64> {
         let dims = usize::try_from(dims).ok()?;
         let header = 12usize.checked_add(dims.checked_mul(8)?)?;
         let mut elements = 1u64;
@@ -438,12 +452,18 @@ pub(crate) fn array_header(raw: &[u8], pg_type: &Type) -> PgWireResult<()> {
             elements = elements.checked_mul(length)?;
         }
         let left = raw.len().checked_sub(header)? as u64;
-        Some(dims == 0 || elements.checked_mul(4)? <= left)
+        let count = if dims == 0 { 0 } else { elements };
+        (count.checked_mul(4)? <= left).then_some(count)
     };
-    if held() != Some(true) {
+    let Some(count) = held() else {
         return Err(insufficient());
-    }
-    let bounds = usize::try_from(dims).unwrap_or(0);
+    };
+    // An empty array is `{}` whatever its bounds, as array_recv returns it.
+    let bounds = if count == 0 {
+        0
+    } else {
+        usize::try_from(dims).unwrap_or(0)
+    };
     if (0..bounds).any(|d| word(4 + 2 * d) != Some(1)) {
         return Err(user_error(
             "0A000",

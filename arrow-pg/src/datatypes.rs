@@ -147,6 +147,12 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
 /// The zone a bound timestamptz holds its instant in.
 pub const PARAM_ZONE: &str = "UTC";
 
+/// [`PARAM_ZONE`], shared, so a bound timestamptz allocates no zone of its own.
+pub fn param_zone() -> Arc<str> {
+    static ZONE: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| PARAM_ZONE.into());
+    Arc::clone(&ZONE)
+}
+
 /// The Arrow type a parameter the client declared as `pg_type` at Parse takes,
 /// the type its value decodes to at Bind: the scalar types with one such type
 /// (jsonb: an unshredded Variant, whose bound value is its text, read as jsonb
@@ -190,7 +196,7 @@ pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
         Type::DATE => DataType::Date32,
         Type::TIME => DataType::Time64(TimeUnit::Microsecond),
         Type::TIMESTAMP => DataType::Timestamp(TimeUnit::Microsecond, None),
-        Type::TIMESTAMPTZ => DataType::Timestamp(TimeUnit::Microsecond, Some(PARAM_ZONE.into())),
+        Type::TIMESTAMPTZ => DataType::Timestamp(TimeUnit::Microsecond, Some(param_zone())),
         Type::JSONB => crate::jsonb::variant_storage_type(),
         _ => return None,
     })

@@ -529,10 +529,15 @@ mod tests {
             let plan = ctx.state().statement_to_plan(statement).await.unwrap();
             let plan = with_declared_types(plan, &[Some(declared)]).unwrap();
             let typed = plan.get_parameter_types().unwrap().remove("$1").flatten();
-            let Some(DataType::List(item)) = typed else {
-                panic!("{sql}: $1 is a list, got {typed:?}");
+            // The declared list whole: its element's type, name, nullability and a text[]'s `text` tag.
+            let item = Field::new_list_field(element.clone(), true);
+            let item = match declared == Type::TEXT_ARRAY {
+                true => {
+                    item.with_metadata(HashMap::from([("pg.type".to_owned(), "text".to_owned())]))
+                }
+                false => item,
             };
-            assert_eq!(item.data_type(), &element);
+            assert_eq!(typed, Some(DataType::List(Arc::new(item))), "{sql}");
 
             let bound = ScalarValue::List(ScalarValue::new_list_nullable(&values, &element));
             let plan = plan.with_param_values(vec![bound]).unwrap();

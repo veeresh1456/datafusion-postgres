@@ -16,7 +16,7 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
 use pgwire::types::format::FormatOptions;
 
-use super::{PARAM_ZONE, arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type, params};
+use super::{arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type, param_zone, params};
 
 pub async fn encode_dataframe(
     df: DataFrame,
@@ -321,7 +321,10 @@ pub(crate) fn coerce_float_value(
     }
 }
 
-fn coerce_interval_value(value: Option<Interval>, target: &DataType) -> PgWireResult<ScalarValue> {
+pub(crate) fn coerce_interval_value(
+    value: Option<Interval>,
+    target: &DataType,
+) -> PgWireResult<ScalarValue> {
     match target {
         DataType::Interval(IntervalUnit::YearMonth) => Ok(match value {
             Some(i) => {
@@ -760,7 +763,7 @@ where
                 let value = portal
                     .parameter::<params::PgTimestamp>(i, &pg_type)
                     .map_err(params::coded)?;
-                let zone = (pg_type == Type::TIMESTAMPTZ).then(|| PARAM_ZONE.into());
+                let zone = (pg_type == Type::TIMESTAMPTZ).then(param_zone);
                 let at = ScalarValue::TimestampMicrosecond(value.map(|t| t.0), zone);
                 deserialized_params.push(params::coerced(at, inferenced_type)?);
             }
@@ -1004,8 +1007,7 @@ where
                 let value = portal
                     .parameter::<Vec<Option<params::PgTimestamp>>>(i, &pg_type)
                     .map_err(params::coded)?;
-                let zone: Option<Arc<str>> =
-                    (pg_type == Type::TIMESTAMPTZ_ARRAY).then(|| PARAM_ZONE.into());
+                let zone: Option<Arc<str>> = (pg_type == Type::TIMESTAMPTZ_ARRAY).then(param_zone);
                 let micros = |t: Option<params::PgTimestamp>| {
                     ScalarValue::TimestampMicrosecond(t.map(|t| t.0), zone.clone())
                 };
@@ -1215,7 +1217,8 @@ mod tests {
     /// infinity sentinels (22008, where postgres-types wrapped 24:00:00 to
     /// midnight and failed infinity with 22P02), and an array header whose
     /// flags (22P03) or element oid (42804) array_recv refuses, or whose lower
-    /// bound a list can't keep (0A000, where `$1[1]` read another element).
+    /// bound a list can't keep (0A000, where `$1[1]` read another element); an
+    /// empty array with any lower bound is `{}`, as array_recv returns it.
     #[test]
     fn binary_values_postgresql_refuses_fail_with_its_sqlstate() {
         assert_eq!(code(&binary(b"a\0b", Type::TEXT), None), "22021");
@@ -1251,6 +1254,9 @@ mod tests {
         assert_eq!(code(&binary(&element, Type::INT8_ARRAY), None), "42804");
         let bound = array_bytes([1, 0, 20, 1, 0], &[seven.as_slice()]);
         assert_eq!(code(&binary(&bound, Type::INT8_ARRAY), None), "0A000");
+        let empty = array_bytes([1, 0, 20, 0, 0], &[]);
+        let portal = binary(&empty, Type::INT8_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&[], DataType::Int64));
         let fine = array_bytes([1, 1, 20, 1, 1], &[seven.as_slice()]);
         let int8 = [ScalarValue::Int64(Some(7))];
         let portal = binary(&fine, Type::INT8_ARRAY);
@@ -1294,6 +1300,13 @@ mod tests {
         assert_eq!(
             get_result(&portal, None),
             ScalarValue::Time64Nanosecond(Some(3_600_000_000_000))
+        );
+        // An interval in a form pgwire's reader refuses, at the plan's unit.
+        let portal = text_portal("1 week", Type::INTERVAL);
+        let day_time = DataType::Interval(IntervalUnit::DayTime);
+        assert_eq!(
+            get_result(&portal, Some(&day_time)),
+            ScalarValue::new_interval_dt(7, 0)
         );
         let portal = text_portal("a''b  ", Type::BPCHAR);
         assert_eq!(
