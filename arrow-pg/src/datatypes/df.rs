@@ -619,14 +619,16 @@ where
         // types (e.g. tokio-postgres); it carries the semantically-typed
         // overrides (oid-alias, pgvector) that the physical Arrow mapping
         // would otherwise lose.
-        if let Some(ty) = pg_type_hint
-            && ty != Type::UNKNOWN
+        let hint = pg_type_hint.filter(|t| *t != Type::UNKNOWN);
+        // An unspecified or varchar[] array a char(n) column types is read as
+        // its bpchar[], its elements without their trailing spaces, as
+        // PostgreSQL resolves bpchar = varchar as bpchar; a text[] stays text.
+        if matches!(hint, None | Some(Type::VARCHAR_ARRAY))
+            && inferenced_type.is_some_and(super::is_bpchar_list)
         {
-            Ok(ty)
-        } else if inferenced_type.is_some_and(super::is_bpchar_list) {
-            // An unspecified array a char(n) column types: its bpchar[], so its
-            // elements are read without their trailing spaces.
             Ok(Type::BPCHAR_ARRAY)
+        } else if let Some(ty) = hint {
+            Ok(ty)
         } else if let Some(ty) = server_type
             && *ty != Type::UNKNOWN
         {
@@ -1348,7 +1350,8 @@ mod tests {
     /// Why: psycopg and node-pg send an array unspecified; against a char(n)
     /// column (`code = ANY ($1)`, typed a bpchar-tagged list) it is that
     /// column's bpchar[], as in PostgreSQL, so `{"a  "}` matches `a`, in text
-    /// and binary; a declared text[] keeps its spaces (bpchar = text is text).
+    /// and binary, as a declared varchar[] or bpchar[] does; a declared text[]
+    /// keeps its spaces (bpchar = text is text).
     #[test]
     fn unspecified_bpchar_array_drops_trailing_spaces() {
         with_stub_input();
@@ -1379,11 +1382,15 @@ mod tests {
         let data = encode_param(&vec![Some("a  "), None], &Type::TEXT_ARRAY);
         let portal = portal_of(vec![Some(data)], vec![FORMAT_CODE_BINARY], vec![None]);
         assert_eq!(texts(get_result(&portal, Some(&bpchar))), a);
-        let portal = portal_of(
-            vec![raw],
-            vec![FORMAT_CODE_TEXT],
-            vec![Some(Type::TEXT_ARRAY)],
-        );
+        let types = |t: Type| vec![Some(t)];
+        for t in [Type::VARCHAR_ARRAY, Type::BPCHAR_ARRAY] {
+            let portal = portal_of(vec![raw.clone()], vec![FORMAT_CODE_TEXT], types(t.clone()));
+            assert_eq!(texts(get_result(&portal, Some(&bpchar))), a);
+            let data = encode_param(&vec![Some("a  "), None], &t);
+            let portal = portal_of(vec![Some(data)], vec![FORMAT_CODE_BINARY], types(t));
+            assert_eq!(texts(get_result(&portal, Some(&bpchar))), a);
+        }
+        let portal = portal_of(vec![raw], vec![FORMAT_CODE_TEXT], types(Type::TEXT_ARRAY));
         let kept = vec![Some("a  ".to_owned()), None];
         assert_eq!(texts(get_result(&portal, Some(&bpchar))), kept);
     }
