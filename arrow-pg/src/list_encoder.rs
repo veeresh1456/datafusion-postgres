@@ -7,10 +7,10 @@ use arrow::{
         Decimal128Array, Decimal256Array, DurationMicrosecondArray, DurationMillisecondArray,
         DurationNanosecondArray, DurationSecondArray, IntervalDayTimeArray,
         IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeBinaryArray, LargeListArray,
-        LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray, StringViewArray,
-        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-        TimestampSecondArray, timezone::Tz,
+        LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray, StringBuilder,
+        StringViewArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+        Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray, timezone::Tz,
     },
     datatypes::{
         DataType, Date32Type, Date64Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -27,10 +27,10 @@ use datafusion::arrow::{
         Decimal128Array, Decimal256Array, DurationMicrosecondArray, DurationMillisecondArray,
         DurationNanosecondArray, DurationSecondArray, IntervalDayTimeArray,
         IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeBinaryArray, LargeListArray,
-        LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray, StringViewArray,
-        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-        TimestampSecondArray, timezone::Tz,
+        LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray, StringBuilder,
+        StringViewArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+        Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray, timezone::Tz,
     },
     datatypes::{
         DataType, Date32Type, Date64Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -41,12 +41,15 @@ use datafusion::arrow::{
     temporal_conversions::{as_date, as_time},
 };
 
+use bytes::{BufMut, BytesMut};
 use chrono::{DateTime, TimeZone, Utc};
 use pg_interval::Interval as PgInterval;
-use pgwire::api::results::FieldInfo;
+use pgwire::api::results::{FieldFormat, FieldInfo};
 use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::types::ToSqlText;
+use postgres_types::{IsNull, ToSql};
 
-use crate::encoder::{Encoder, PgFloat};
+use crate::encoder::{Encoder, PgFloat, encode_value};
 use crate::error::ToSqlError;
 use crate::numeric::NumericOut;
 use crate::struct_encoder::encode_structs;
@@ -649,5 +652,106 @@ pub fn encode_list<T: Encoder>(
             "Unsupported List Datatype {} and array {:?}",
             list_type, arr
         )))),
+    }
+}
+
+/// Each list of `list` as PostgreSQL's array_out text (`{1,NULL}`, an element
+/// quoted where the wire's text format quotes it), each element as the wire's
+/// text format prints it; NULL for a NULL list. One buffer serves the column.
+pub fn array_text(list: &ListArray) -> PgWireResult<StringArray> {
+    let DataType::List(element) = list.data_type() else {
+        return Err(PgWireError::ApiError(ToSqlError::from(
+            "not a list".to_owned(),
+        )));
+    };
+    let pg_type = crate::datatypes::into_pg_type(list.data_type())?;
+    let pg_field = FieldInfo::new(String::new(), None, None, pg_type, FieldFormat::Text);
+    let mut text = TextEncoder::default();
+    let offsets = list.value_offsets();
+    let mut out = StringBuilder::with_capacity(list.len(), 0);
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            out.append_null();
+            continue;
+        }
+        text.out.clear();
+        text.out.put_u8(b'{');
+        let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+        for idx in start..end {
+            if idx > start {
+                text.out.put_u8(b',');
+            }
+            encode_value(&mut text, list.values(), idx, element, &pg_field)?;
+            if text.null {
+                text.out.put_slice(b"NULL");
+            }
+        }
+        text.out.put_u8(b'}');
+        let row_text =
+            std::str::from_utf8(&text.out).map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        out.append_value(row_text);
+    }
+    Ok(out.finish())
+}
+
+/// An element's text, written after the ones before it.
+#[derive(Default)]
+struct TextEncoder {
+    out: BytesMut,
+    null: bool,
+}
+
+impl Encoder for TextEncoder {
+    type Item = ();
+
+    fn encode_field<T>(&mut self, value: &T, pg_field: &FieldInfo) -> PgWireResult<()>
+    where
+        T: ToSql + ToSqlText + Sized,
+    {
+        let options = pg_field.format_options();
+        let written = value
+            .to_sql_text(pg_field.datatype(), &mut self.out, options)
+            .map_err(PgWireError::ApiError)?;
+        self.null = matches!(written, IsNull::Yes);
+        Ok(())
+    }
+
+    fn take_row(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(feature = "datafusion"))]
+    use arrow::array::ListBuilder;
+    #[cfg(feature = "datafusion")]
+    use datafusion::arrow::array::ListBuilder;
+
+    use super::*;
+
+    /// Why: an array cast to text is PostgreSQL's array_out form, its NULLs
+    /// kept (`{1,NULL}`, `{NULL}`, `{}`), a text element quoted where array_out
+    /// quotes it (arrow's cast gave `[1, ]` and `[]`).
+    #[test]
+    fn array_text_is_array_out() {
+        let ints = ListArray::from_iter_primitive::<Int16Type, _, _>(vec![
+            Some(vec![Some(1), None]),
+            Some(vec![None]),
+            Some(vec![]),
+            None,
+        ]);
+        let text = array_text(&ints).unwrap();
+        let got: Vec<Option<&str>> = text.iter().collect();
+        assert_eq!(
+            got,
+            vec![Some("{1,NULL}"), Some("{NULL}"), Some("{}"), None]
+        );
+
+        let mut texts = ListBuilder::new(StringBuilder::new());
+        texts.values().append_value("a b");
+        texts.values().append_value("x");
+        texts.values().append_null();
+        texts.append(true);
+        let text = array_text(&texts.finish()).unwrap();
+        assert_eq!(text.value(0), "{\"a b\",x,NULL}");
     }
 }
