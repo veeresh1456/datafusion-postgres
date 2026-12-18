@@ -429,7 +429,7 @@ pub(crate) fn array_header(raw: &[u8], pg_type: &Type) -> PgWireResult<()> {
             ),
         ));
     }
-    let fits = || -> Option<bool> {
+    let held = || -> Option<bool> {
         let dims = usize::try_from(dims).ok()?;
         let header = 12usize.checked_add(dims.checked_mul(8)?)?;
         let mut elements = 1u64;
@@ -440,7 +440,7 @@ pub(crate) fn array_header(raw: &[u8], pg_type: &Type) -> PgWireResult<()> {
         let left = raw.len().checked_sub(header)? as u64;
         Some(dims == 0 || elements.checked_mul(4)? <= left)
     };
-    if fits() != Some(true) {
+    if held() != Some(true) {
         return Err(insufficient());
     }
     let bounds = usize::try_from(dims).unwrap_or(0);
