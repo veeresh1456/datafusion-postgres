@@ -429,7 +429,9 @@ mod tests {
             assert_eq!(out_text(m, s), want);
             let (_, read) = out_binary(m, s);
             assert_eq!(read.digits, m.unsigned_abs().to_string(), "{want}");
-            assert_eq!((read.scale, read.negative), (s as u8, m < 0), "{want}");
+            // A zero reads back with no fraction digits: a numeric's display scale is not kept.
+            let scale = if m == 0 { 0 } else { s as u8 };
+            assert_eq!((read.scale, read.negative), (scale, m < 0), "{want}");
         }
         assert_eq!(out_text(12, -2), "1200");
         // 12.30: one group 12, one 3000, weight 0, scale 2; zero: no digits
