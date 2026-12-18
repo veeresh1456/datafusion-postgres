@@ -349,7 +349,12 @@ pub(crate) fn coerce_interval_value(
                         "Cannot coerce INTERVAL with sub-millisecond precision to DayTime interval",
                     ));
                 }
-                ScalarValue::new_interval_dt(i.days, (i.microseconds / 1000) as i32)
+                // A day-time interval holds about 24.8 days of time in its milliseconds: past them,
+                // PostgreSQL's interval field overflow, never a wrapped value.
+                let millis = i32::try_from(i.microseconds / 1000).map_err(|_| {
+                    params::user_error("22015", "interval field value out of range")
+                })?;
+                ScalarValue::new_interval_dt(i.days, millis)
             }
             None => ScalarValue::IntervalDayTime(None),
         }),
@@ -1286,8 +1291,9 @@ mod tests {
 
     /// Why: a text-format value is read by the server's input, given the
     /// type's natural Arrow type, and then takes the plan's type as a binary
-    /// one does (an int2 compared with a bigint column binds as a bigint); a
-    /// text keeps its bytes, `''` and a bpchar's trailing spaces too.
+    /// one does (an int2 compared with a bigint column binds as a bigint, an
+    /// interval at the plan's unit, 22015 past it); a text keeps its bytes,
+    /// `''` and a bpchar's trailing spaces too.
     #[test]
     fn text_values_take_the_servers_input_and_the_plans_type() {
         with_stub_input();
@@ -1300,6 +1306,12 @@ mod tests {
         assert_eq!(
             get_result(&portal, None),
             ScalarValue::Time64Nanosecond(Some(3_600_000_000_000))
+        );
+        // A day-time interval past its milliseconds' 24.8 days of time fails, never wraps.
+        let portal = make_portal(&Interval::new(0, 0, 30 * 86_400_000_000), Type::INTERVAL);
+        assert_eq!(
+            code(&portal, Some(&DataType::Interval(IntervalUnit::DayTime))),
+            "22015"
         );
         // An interval in a form pgwire's reader refuses, at the plan's unit.
         let portal = text_portal("1 week", Type::INTERVAL);
