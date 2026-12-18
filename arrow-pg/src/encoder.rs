@@ -329,58 +329,6 @@ fn encode_int2vector_text<T: Encoder>(
     encoder.encode_field(&Int2VectorText(text.join(" ")), pg_field)
 }
 
-/// A timestamp, time or interval whose text drops its fraction's trailing zeros, and a zero fraction whole
-/// (`13:45:30`, `00:00:01.5`), as Postgres prints them; binary is unchanged.
-#[derive(Debug)]
-struct Trimmed<T>(T);
-
-impl<T: ToSql> ToSql for Trimmed<T> {
-    fn to_sql(
-        &self,
-        ty: &postgres_types::Type,
-        out: &mut bytes::BytesMut,
-    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        self.0.to_sql(ty, out)
-    }
-
-    fn accepts(ty: &postgres_types::Type) -> bool {
-        T::accepts(ty)
-    }
-
-    postgres_types::to_sql_checked!();
-}
-
-impl<T: ToSqlText> ToSqlText for Trimmed<T> {
-    fn to_sql_text(
-        &self,
-        ty: &postgres_types::Type,
-        out: &mut bytes::BytesMut,
-        options: &pgwire::types::format::FormatOptions,
-    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        let start = out.len();
-        let null = self.0.to_sql_text(ty, out, options)?;
-        // The seconds' fraction: six digits after `:ss.`.
-        let text = &out[start..];
-        let at = (3..text.len().saturating_sub(6)).find(|&i| {
-            text[i] == b'.'
-                && text[i - 3] == b':'
-                && text[i + 1..i + 7].iter().all(u8::is_ascii_digit)
-        });
-        if let Some(at) = at.map(|i| start + i) {
-            let zeros = out[at + 1..at + 7]
-                .iter()
-                .rev()
-                .take_while(|b| **b == b'0')
-                .count();
-            let cut = if zeros == 6 { 7 } else { zeros };
-            let tail = out.split_off(at + 7);
-            out.truncate(at + 7 - cut);
-            out.extend_from_slice(&tail);
-        }
-        Ok(null)
-    }
-}
-
 /// A float whose text is Postgres's `Infinity` and `-Infinity` (float8out), which drivers parse (Java's and .NET's
 /// parsers refuse pgwire's `inf`), an array's element's too; every other value's text, and binary, is pgwire's.
 #[derive(Debug)]
@@ -737,22 +685,22 @@ pub fn encode_value<T: Encoder>(
         DataType::Date64 => encoder.encode_field(&get_date64_value(arr, idx), pg_field)?,
         DataType::Time32(unit) => match unit {
             TimeUnit::Second => {
-                encoder.encode_field(&Trimmed(get_time32_second_value(arr, idx)), pg_field)?
+                encoder.encode_field(&get_time32_second_value(arr, idx), pg_field)?
             }
             TimeUnit::Millisecond => {
-                encoder.encode_field(&Trimmed(get_time32_millisecond_value(arr, idx)), pg_field)?
+                encoder.encode_field(&get_time32_millisecond_value(arr, idx), pg_field)?
             }
             _ => {}
         },
-        DataType::Time64(unit) => {
-            match unit {
-                TimeUnit::Microsecond => encoder
-                    .encode_field(&Trimmed(get_time64_microsecond_value(arr, idx)), pg_field)?,
-                TimeUnit::Nanosecond => encoder
-                    .encode_field(&Trimmed(get_time64_nanosecond_value(arr, idx)), pg_field)?,
-                _ => {}
+        DataType::Time64(unit) => match unit {
+            TimeUnit::Microsecond => {
+                encoder.encode_field(&get_time64_microsecond_value(arr, idx), pg_field)?
             }
-        }
+            TimeUnit::Nanosecond => {
+                encoder.encode_field(&get_time64_nanosecond_value(arr, idx), pg_field)?
+            }
+            _ => {}
+        },
         DataType::Timestamp(unit, timezone) => match unit {
             TimeUnit::Second => {
                 if arr.is_null(idx) {
@@ -765,10 +713,10 @@ pub fn encode_value<T: Encoder>(
                         .value_as_datetime_with_tz(idx, tz)
                         .map(|d| d.fixed_offset());
 
-                    encoder.encode_field(&Trimmed(value), pg_field)?;
+                    encoder.encode_field(&value, pg_field)?;
                 } else {
                     let value = ts_array.value_as_datetime(idx);
-                    encoder.encode_field(&Trimmed(value), pg_field)?;
+                    encoder.encode_field(&value, pg_field)?;
                 }
             }
             TimeUnit::Millisecond => {
@@ -784,10 +732,10 @@ pub fn encode_value<T: Encoder>(
                     let value = ts_array
                         .value_as_datetime_with_tz(idx, tz)
                         .map(|d| d.fixed_offset());
-                    encoder.encode_field(&Trimmed(value), pg_field)?;
+                    encoder.encode_field(&value, pg_field)?;
                 } else {
                     let value = ts_array.value_as_datetime(idx);
-                    encoder.encode_field(&Trimmed(value), pg_field)?;
+                    encoder.encode_field(&value, pg_field)?;
                 }
             }
             TimeUnit::Microsecond => {
@@ -803,10 +751,10 @@ pub fn encode_value<T: Encoder>(
                     let value = ts_array
                         .value_as_datetime_with_tz(idx, tz)
                         .map(|d| d.fixed_offset());
-                    encoder.encode_field(&Trimmed(value), pg_field)?;
+                    encoder.encode_field(&value, pg_field)?;
                 } else {
                     let value = ts_array.value_as_datetime(idx);
-                    encoder.encode_field(&Trimmed(value), pg_field)?;
+                    encoder.encode_field(&value, pg_field)?;
                 }
             }
             TimeUnit::Nanosecond => {
@@ -822,10 +770,10 @@ pub fn encode_value<T: Encoder>(
                     let value = ts_array
                         .value_as_datetime_with_tz(idx, tz)
                         .map(|d| d.fixed_offset());
-                    encoder.encode_field(&Trimmed(value), pg_field)?;
+                    encoder.encode_field(&value, pg_field)?;
                 } else {
                     let value = ts_array.value_as_datetime(idx);
-                    encoder.encode_field(&Trimmed(value), pg_field)?;
+                    encoder.encode_field(&value, pg_field)?;
                 }
             }
         },
@@ -857,7 +805,7 @@ pub fn encode_value<T: Encoder>(
                     IntervalMonthDayNanoType::to_parts(interval_array.value(idx));
 
                 encoder.encode_field(
-                    &Trimmed(PgInterval::new(months, days, nanoseconds / 1000i64)),
+                    &PgInterval::new(months, days, nanoseconds / 1000i64),
                     pg_field,
                 )?;
             }

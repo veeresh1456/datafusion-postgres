@@ -3,15 +3,15 @@
 //! Decimal128 when it fits 38 digits and as a Decimal256 when it fits 76, as
 //! DataFusion types a SQL literal of more than 38 digits, so the column's cast
 //! rounds it once (Python's `Decimal(0.1)` has 55 digits). A value past 76
-//! digits or a scale past 76 fails with 22003 rather than being rounded twice;
-//! fraction zeros past the last nonzero digit don't count. A result numeric
+//! digits or a scale past 76 fails with 22003 rather than being rounded twice.
+//! Fraction zeros past the last nonzero digit hold no value and are dropped, so
+//! `1.50` is read as 1.5 and `0.00` as 0. A result numeric
 //! (`NumericOut`) is written from its unscaled integer and scale, as
 //! numeric_out and numeric_send write it, at any scale a Decimal128 has.
 
 use std::error::Error;
 use std::fmt;
 use std::io::Write;
-use std::num::IntErrorKind;
 
 use bytes::{BufMut, BytesMut};
 use pgwire::types::format::FormatOptions;
@@ -20,12 +20,6 @@ use postgres_types::{FromSql, IsNull, ToSql, Type};
 
 /// The digits a Decimal256 holds.
 pub const MAX_DIGITS: usize = 76;
-
-/// PostgreSQL 17's bound on a text numeric's exponent: numeric.c
-/// `set_var_from_str` (REL_17_STABLE numeric.c:7183) fails with "value
-/// overflows numeric format" (22003) once `exponent > PG_INT32_MAX / 2`, on the
-/// exponent's magnitude, so ±1073741823 is accepted.
-const MAX_EXPONENT: u64 = (i32::MAX / 2) as u64;
 
 /// A numeric: its sign, the digits of its unscaled value without leading
 /// zeros ("0" for zero), and its scale (the digits after the point).
@@ -44,8 +38,7 @@ impl NumericParam {
     }
 }
 
-/// A numeric past what a Decimal256 holds, or an exponent past PostgreSQL's:
-/// numeric_value_out_of_range (22003), with its message.
+/// A numeric past what a Decimal256 holds: numeric_value_out_of_range (22003).
 #[derive(Debug)]
 pub struct NumericRange(String);
 
@@ -54,10 +47,6 @@ impl NumericRange {
         Box::new(NumericRange(format!(
             "numeric parameter {value} is past 76 digits"
         )))
-    }
-
-    fn exponent() -> BoxError {
-        Box::new(NumericRange("value overflows numeric format".to_owned()))
     }
 }
 
@@ -85,15 +74,11 @@ impl Error for NumericBinary {}
 type BoxError = Box<dyn Error + Sync + Send>;
 
 /// The numeric of sign `negative`, integer digits `int` and fraction digits
-/// `frac` (ASCII digits, checked by the caller).
+/// `frac` (ASCII digits, checked by the caller), without the fraction's
+/// trailing zeros.
 fn normalized(negative: bool, int: &str, frac: &str) -> Result<NumericParam, BoxError> {
     let int = int.trim_start_matches('0');
-    // Zeros past the last nonzero fraction digit hold no value; they are kept
-    // only while the scale fits.
-    let frac = match int.len() + frac.len() > MAX_DIGITS || frac.len() > MAX_DIGITS {
-        true => frac.trim_end_matches('0'),
-        false => frac,
-    };
+    let frac = frac.trim_end_matches('0');
     let digits = format!("{int}{frac}");
     let significant = digits.trim_start_matches('0');
     if significant.len() > MAX_DIGITS || frac.len() > MAX_DIGITS {
@@ -156,19 +141,25 @@ impl<'a> FromSql<'a> for NumericParam {
     }
 }
 
-/// `s` without its underscores, which PostgreSQL 17's numeric_in allows only
-/// between two digits (`1_000.5`, `1e1_0`); None for one elsewhere.
-fn without_underscores(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let digit = |i: Option<usize>| i.and_then(|i| b.get(i)).is_some_and(u8::is_ascii_digit);
-    let placed =
-        (0..b.len()).all(|i| b[i] != b'_' || (digit(i.checked_sub(1)) && digit(Some(i + 1))));
-    placed.then(|| s.replace('_', ""))
+/// An exponent's value: an optional sign and digits, saturated far past any
+/// numeric's reach (the place check refuses it); None for any other text.
+fn exponent_of(e: &str) -> Option<i64> {
+    let (negative, digits) = match e.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, e.strip_prefix('+').unwrap_or(e)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.bytes().fold(0i64, |n, d| {
+        n.saturating_mul(10).saturating_add(i64::from(d - b'0'))
+    });
+    Some(if negative { -n } else { n })
 }
 
 impl<'a> FromSqlText<'a> for NumericParam {
     /// numeric_in's form: optional spaces, an optional sign, digits with an
-    /// optional point, and an optional exponent, underscores between digits.
+    /// optional point, and an optional exponent.
     fn from_sql_text(
         _ty: &Type,
         input: &'a [u8],
@@ -187,36 +178,21 @@ impl<'a> FromSqlText<'a> for NumericParam {
             Some((n, e)) => (n, Some(e)),
             None => (unsigned, None),
         };
-        let number = without_underscores(number).ok_or_else(invalid)?;
-        let (int, frac) = number.split_once('.').unwrap_or((number.as_str(), ""));
+        let (int, frac) = number.split_once('.').unwrap_or((number, ""));
         let ascii = int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit());
         if !ascii || (int.is_empty() && frac.is_empty()) {
             return Err(invalid());
         }
         let exponent = match exponent {
             None => 0,
-            Some(e) => match without_underscores(e).ok_or_else(invalid)?.parse::<i64>() {
-                Ok(e) if e.unsigned_abs() <= MAX_EXPONENT => e,
-                Ok(_) => return Err(NumericRange::exponent()),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
-                    ) =>
-                {
-                    return Err(NumericRange::exponent());
-                }
-                Err(_) => return Err(invalid()),
-            },
+            Some(e) => exponent_of(e).ok_or_else(invalid)?,
         };
         let digits = format!("{int}{frac}");
         if digits.bytes().all(|b| b == b'0') {
-            // A zero keeps its scale, as numeric_in's dscale (`0.00` is 0.00).
-            let scale = (i64::try_from(frac.len())? - exponent).clamp(0, MAX_DIGITS as i64);
-            return normalized(negative, "", &"0".repeat(usize::try_from(scale)?));
+            return normalized(negative, "", "");
         }
         // The point's place among the digits, after the exponent moves it.
-        let point = i64::try_from(int.len())? + exponent;
+        let point = i64::try_from(int.len())?.saturating_add(exponent);
         let len = i64::try_from(digits.len())?;
         // Past 76 places either way the value can't fit: refused before the
         // zeros are written out.
@@ -524,7 +500,7 @@ mod tests {
         assert_eq!(text("0.123456789012345678901234567891").unwrap(), exact);
         assert_eq!(text("-1.5e2").unwrap(), n(-150, 0));
         assert_eq!(text("25e-1").unwrap(), n(25, 1));
-        assert_eq!(text("2.70").unwrap(), n(270, 2));
+        assert_eq!(text("2.70").unwrap(), n(27, 1));
         assert_eq!(text("1E-7").unwrap(), n(1, 7));
         assert_eq!(text("1.5e-8").unwrap(), n(15, 9));
         assert_eq!(text("-2e-3").unwrap(), n(-2, 3));
@@ -539,7 +515,12 @@ mod tests {
         assert!(e.downcast_ref::<NumericRange>().is_some());
         let e = NumericParam::from_sql(&Type::NUMERIC, &binary(&[12345], 0, false, 0)).unwrap_err();
         assert!(e.downcast_ref::<NumericBinary>().is_some());
-        for range in ["1e80", "1e-9223372036854775808", "1e99999999999999999999"] {
+        for range in [
+            "1e80",
+            "1e-9223372036854775808",
+            "1e99999999999999999999",
+            "1e1073741824",
+        ] {
             let e = text(range).unwrap_err();
             assert!(e.downcast_ref::<NumericRange>().is_some(), "{range}");
         }
@@ -547,18 +528,16 @@ mod tests {
             assert!(text(invalid).is_err(), "{invalid}");
         }
         assert_eq!(text("0e5000").unwrap(), n(0, 0));
-        // A zero keeps its scale; underscores between digits; C's spaces only
-        assert_eq!(text("0.00").unwrap(), n(0, 2));
-        assert_eq!(text("-0.0").unwrap(), n(0, 1));
-        assert_eq!(text("0.00e1").unwrap(), n(0, 1));
-        assert_eq!(text("1_000.5").unwrap(), n(10005, 1));
-        assert_eq!(text("1e1_0").unwrap(), n(10i128.pow(10), 0));
+        // A fraction's trailing zeros dropped, a zero's too; no underscores;
+        // C's spaces only
+        assert_eq!(text("0.00").unwrap(), n(0, 0));
+        assert_eq!(text("-0.0").unwrap(), n(0, 0));
+        assert_eq!(text("0.00e1").unwrap(), n(0, 0));
+        assert_eq!(text("1.500").unwrap(), n(15, 1));
         assert_eq!(text(" \t2.5\n").unwrap(), n(25, 1));
         assert_eq!(text("0e1073741823").unwrap(), n(0, 0));
-        for invalid in ["_1", "1_", "1__0", "1_.5", "1._5", "1e_1", "\u{a0}1"] {
+        for invalid in ["1_000.5", "1e1_0", "_1", "1_", "1._5", "1e_1", "\u{a0}1"] {
             assert!(text(invalid).is_err(), "{invalid}");
         }
-        let e = text("1e1073741824").unwrap_err();
-        assert!(e.downcast_ref::<NumericRange>().is_some());
     }
 }
