@@ -19,6 +19,8 @@ use crate::row_encoder::RowEncoder;
 
 #[cfg(feature = "datafusion")]
 pub mod df;
+#[cfg(feature = "datafusion")]
+pub mod params;
 
 /// A result numeric of more than 38 digits: numeric_value_out_of_range
 /// (22003), where PostgreSQL returns it; it is refused, not sent rounded.
@@ -142,15 +144,19 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
     Ok(datatype)
 }
 
+/// The zone a bound timestamptz holds its instant in.
+pub const PARAM_ZONE: &str = "UTC";
+
 /// The Arrow type a parameter the client declared as `pg_type` at Parse takes,
 /// the type its value decodes to at Bind: the scalar types with one such type
 /// (jsonb: an unshredded Variant, whose bound value is its text, read as jsonb
 /// input by the server; numeric: a decimal of the widest precision, a bound
-/// value keeping its own precision and scale), and the arrays of the bool,
-/// integer, float, text, varchar, numeric, date and timestamp types, as lists of
-/// their element types (`id = ANY ($1)` with an int8[] declared, as pgJDBC's
-/// setArray, Npgsql and psycopg bind a list). `None` for the rest
-/// (timestamptz, uuid, ...), which keep the type the plan infers.
+/// value keeping its own precision and scale; timestamptz: a UTC instant), and
+/// the arrays of the bool, integer, float, text, varchar, bpchar, bytea,
+/// numeric, date, time, timestamp and timestamptz types, as lists of their
+/// element types (`id = ANY ($1)` with an int8[] declared, as pgJDBC's
+/// setArray, Npgsql and psycopg bind a list). `None` for the rest (uuid, ...),
+/// which keep the type the plan infers.
 pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
     let element = match *pg_type {
         Type::BOOL_ARRAY => Some(Type::BOOL),
@@ -159,10 +165,13 @@ pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
         Type::INT8_ARRAY => Some(Type::INT8),
         Type::FLOAT4_ARRAY => Some(Type::FLOAT4),
         Type::FLOAT8_ARRAY => Some(Type::FLOAT8),
-        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => Some(Type::TEXT),
+        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY => Some(Type::TEXT),
+        Type::BYTEA_ARRAY => Some(Type::BYTEA),
         Type::NUMERIC_ARRAY => Some(Type::NUMERIC),
         Type::DATE_ARRAY => Some(Type::DATE),
+        Type::TIME_ARRAY => Some(Type::TIME),
         Type::TIMESTAMP_ARRAY => Some(Type::TIMESTAMP),
+        Type::TIMESTAMPTZ_ARRAY => Some(Type::TIMESTAMPTZ),
         _ => None,
     };
     if let Some(element) = element {
@@ -181,8 +190,33 @@ pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
         Type::DATE => DataType::Date32,
         Type::TIME => DataType::Time64(TimeUnit::Microsecond),
         Type::TIMESTAMP => DataType::Timestamp(TimeUnit::Microsecond, None),
+        Type::TIMESTAMPTZ => DataType::Timestamp(TimeUnit::Microsecond, Some(PARAM_ZONE.into())),
         Type::JSONB => crate::jsonb::variant_storage_type(),
         _ => return None,
+    })
+}
+
+/// The field of a parameter declared `pg_type` ([`declared_param_type`]): a
+/// varchar or a bpchar, or a varchar[] or bpchar[] element, tagged
+/// [`PG_TYPE_KEY`] with its type (no typmod, as PostgreSQL types a parameter),
+/// so Describe names it and an array's binary element oid is its own; a text[]
+/// element tagged `text`, which a server compares as text, not as a char(n)
+/// column's bpchar (PostgreSQL's bpchar = text is text = text).
+pub fn declared_param_field(pg_type: &Type) -> Option<Field> {
+    let t = declared_param_type(pg_type)?;
+    let tag = match *pg_type {
+        Type::VARCHAR | Type::VARCHAR_ARRAY => "varchar",
+        Type::BPCHAR | Type::BPCHAR_ARRAY => "bpchar",
+        Type::TEXT_ARRAY => "text",
+        _ => return Some(Field::new("", t, true)),
+    };
+    let metadata = std::collections::HashMap::from([(PG_TYPE_KEY.to_owned(), tag.to_owned())]);
+    Some(match t {
+        DataType::List(item) => {
+            let item = item.as_ref().clone().with_metadata(metadata);
+            Field::new("", DataType::List(Arc::new(item)), true)
+        }
+        t => Field::new("", t, true).with_metadata(metadata),
     })
 }
 
@@ -239,6 +273,18 @@ pub const PG_CHAR_KEY: &str = "pg.char";
 /// `n + 4` (-1 without `n`), and a `bpchar(n)` value is padded with spaces to
 /// `n` characters on output, as Postgres stores it.
 pub const PG_TYPE_KEY: &str = "pg.type";
+
+/// varchar, bpchar, varchar[] or bpchar[] for a field (or a list's element)
+/// tagged [`PG_TYPE_KEY`] so, whatever its typmod; `None` for any other.
+pub fn string_type(field: &Field) -> Option<Type> {
+    if let DataType::List(item) = field.data_type() {
+        return match pg_string_type(item)?.0 {
+            Type::VARCHAR => Some(Type::VARCHAR_ARRAY),
+            _ => Some(Type::BPCHAR_ARRAY),
+        };
+    }
+    pg_string_type(field).map(|(t, _)| t)
+}
 
 /// The declared string type in a field's [`PG_TYPE_KEY`] metadata, with its
 /// typmod; `None` for any other value.
@@ -346,7 +392,7 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         return Ok(Type::CHAR);
     }
 
-    if let Some((pg_type, _)) = pg_string_type(field) {
+    if let Some(pg_type) = string_type(field) {
         return Ok(pg_type);
     }
 

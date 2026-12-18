@@ -247,31 +247,9 @@ impl ExtendedQueryHandler for DfSessionService {
     {
         let query = &portal.statement.statement.0;
         log::debug!("Received execute extended query: {query}");
-        // Check query hooks first
-        if !self.query_hooks.is_empty()
-            && let (_, Some((statement, plan))) = &portal.statement.statement
-        {
-            // TODO: in the case where query hooks all return None, we do the param handling again later.
-            let param_types = planner::get_inferred_parameter_types(plan)
-                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-            let wire_types = parameter_wire_types(plan)?;
-            let wire_type_refs: Vec<Option<&Type>> = wire_types.iter().map(Some).collect();
-            let inferenced: Vec<Option<DataType>> =
-                planner::ordered_parameter_entries(&param_types)
-                    .into_iter()
-                    .map(|(_, datatype)| datatype)
-                    .collect();
-            let inferenced_refs: Vec<Option<&DataType>> = inferenced
-                .iter()
-                .map(|datatype| datatype.as_ref())
-                .collect();
-
-            let param_values: ParamValues = df::deserialize_parameters_with_server_types(
-                portal,
-                &inferenced_refs,
-                &wire_type_refs,
-            )?;
-
+        if let (_, Some((statement, plan))) = &portal.statement.statement {
+            // Each value is decoded once, for the hooks and the plan alike.
+            let param_values = bound_values(portal, plan)?;
             for hook in &self.query_hooks {
                 if let Some(result) = hook
                     .handle_extended_query(
@@ -286,28 +264,6 @@ impl ExtendedQueryHandler for DfSessionService {
                     return result;
                 }
             }
-        }
-
-        if let (_, Some((statement, plan))) = &portal.statement.statement {
-            let param_types = planner::get_inferred_parameter_types(plan)
-                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-            let wire_types = parameter_wire_types(plan)?;
-            let wire_type_refs: Vec<Option<&Type>> = wire_types.iter().map(Some).collect();
-            let inferenced: Vec<Option<DataType>> =
-                planner::ordered_parameter_entries(&param_types)
-                    .into_iter()
-                    .map(|(_, datatype)| datatype)
-                    .collect();
-            let inferenced_refs: Vec<Option<&DataType>> = inferenced
-                .iter()
-                .map(|datatype| datatype.as_ref())
-                .collect();
-
-            let param_values = df::deserialize_parameters_with_server_types(
-                portal,
-                &inferenced_refs,
-                &wire_type_refs,
-            )?;
 
             let plan = plan
                 .clone()
@@ -474,6 +430,20 @@ impl QueryParser for Parser {
             Ok(vec![])
         }
     }
+}
+
+/// A portal's parameters decoded as its plan types them (`parameter_wire_types`).
+fn bound_values<S: Clone>(portal: &Portal<S>, plan: &LogicalPlan) -> PgWireResult<ParamValues> {
+    let param_types = planner::get_inferred_parameter_types(plan)
+        .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+    let wire_types = parameter_wire_types(plan)?;
+    let wire_type_refs: Vec<Option<&Type>> = wire_types.iter().map(Some).collect();
+    let inferenced: Vec<Option<DataType>> = planner::ordered_parameter_entries(&param_types)
+        .into_iter()
+        .map(|(_, datatype)| datatype)
+        .collect();
+    let inferenced_refs: Vec<Option<&DataType>> = inferenced.iter().map(Option::as_ref).collect();
+    df::deserialize_parameters_with_server_types(portal, &inferenced_refs, &wire_type_refs)
 }
 
 /// The parameter wire types the server reports in `ParameterDescription` for a

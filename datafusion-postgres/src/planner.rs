@@ -59,8 +59,8 @@ pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<
             if kept && !untyped(&id) {
                 return None;
             }
-            let t = arrow_pg::datatypes::declared_param_type(t)?;
-            Some((id, Arc::new(Field::new("", t, true))))
+            let field = arrow_pg::datatypes::declared_param_field(t)?;
+            Some((id, Arc::new(field)))
         })
         .collect();
     if declared.is_empty() {
@@ -260,7 +260,10 @@ pub fn get_inferred_parameter_types(
 ///   the Int32 storage would imply, so drivers can bind their `u32` OID;
 /// * `pg.vector` columns (`INSERT ... VALUES ($1, $2)` into a `vector(n)
 ///   column): report the pgvector `vector` type (OID 16385) instead of the
-///   physical `float4[]`, so drivers can binary-encode the vector.
+///   physical `float4[]`, so drivers can binary-encode the vector;
+/// * `pg.type` varchar and bpchar (a declared one, a varchar(n) or char(n)
+///   column's) and their arrays: report varchar, bpchar, `_varchar` or
+///   `_bpchar`, not text.
 ///
 /// See the `pg.oid_alias` / `pg.vector` cross-crate contracts in arrow-pg.
 pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
@@ -285,6 +288,10 @@ pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
                     if arrow_pg::jsonb::is_jsonb_field(field) {
                         overrides.insert(id.to_string(), Type::JSONB);
                     }
+                    // varchar, bpchar and their arrays (`pg.type`), typmod aside
+                    if let Some(ty) = arrow_pg::datatypes::string_type(field) {
+                        overrides.insert(id.to_string(), ty);
+                    }
                     // pgvector `vector`
                     #[cfg(feature = "pgvector")]
                     if arrow_pg::datatypes::is_pg_vector_field(field) {
@@ -303,7 +310,7 @@ pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
 /// Unwrap a `$N` placeholder (possibly wrapped in a single cast) and return its
 /// id (e.g. `"$1"`) together with the inferred field, if DataFusion resolved
 /// one from the compared/assigned column.
-fn placeholder_field(expr: &Expr) -> Option<(&str, &datafusion::arrow::datatypes::Field)> {
+fn placeholder_field(expr: &Expr) -> Option<(&str, &Field)> {
     let placeholder = match expr {
         Expr::Placeholder(ph) => ph,
         Expr::Cast(cast) => match cast.expr.as_ref() {
@@ -454,6 +461,35 @@ mod tests {
         );
     }
 
+    /// A parameter declared varchar, bpchar or an array of them is described
+    /// so (it was text), and a column of its value too: a bpchar[] or
+    /// varchar[] result's binary element oid is its own, as PostgreSQL's.
+    #[tokio::test]
+    async fn declared_varchar_and_bpchar_are_described_so() {
+        let types = [
+            Some(Type::VARCHAR),
+            Some(Type::BPCHAR),
+            Some(Type::VARCHAR_ARRAY),
+            Some(Type::BPCHAR_ARRAY),
+        ];
+        let plan = planned("SELECT $1, $2, $3, $4", &types).await;
+        let overrides = parameter_override_types(&plan);
+        let want = [
+            Type::VARCHAR,
+            Type::BPCHAR,
+            Type::VARCHAR_ARRAY,
+            Type::BPCHAR_ARRAY,
+        ];
+        for (i, t) in want.iter().enumerate() {
+            assert_eq!(overrides.get(&format!("${}", i + 1)), Some(t));
+            let column = Arc::new(plan.schema().field(i).clone());
+            assert_eq!(
+                &arrow_pg::datatypes::field_into_pg_type(&column).unwrap(),
+                t
+            );
+        }
+    }
+
     /// `id = ANY ($1)` with an int8[] or a text[] declared (pgJDBC's setArray,
     /// Npgsql's and psycopg's lists) is typed as a list, so Describe names the
     /// array, and once bound it is planned as an IN list, NULL element kept,
@@ -492,8 +528,11 @@ mod tests {
             let statement = datafusion::sql::parser::Statement::Statement(Box::new(statement));
             let plan = ctx.state().statement_to_plan(statement).await.unwrap();
             let plan = with_declared_types(plan, &[Some(declared)]).unwrap();
-            let list = DataType::new_list(element.clone(), true);
-            assert_eq!(plan.get_parameter_types().unwrap()["$1"], Some(list));
+            let typed = plan.get_parameter_types().unwrap().remove("$1").flatten();
+            let Some(DataType::List(item)) = typed else {
+                panic!("{sql}: $1 is a list, got {typed:?}");
+            };
+            assert_eq!(item.data_type(), &element);
 
             let bound = ScalarValue::List(ScalarValue::new_list_nullable(&values, &element));
             let plan = plan.with_param_values(vec![bound]).unwrap();

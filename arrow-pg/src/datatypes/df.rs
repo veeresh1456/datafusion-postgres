@@ -2,8 +2,7 @@ use std::iter;
 use std::sync::Arc;
 
 use arrow_schema::IntervalUnit;
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit, i256};
+use datafusion::arrow::datatypes::{DataType, TimeUnit, i256};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ParamValues;
 use datafusion::prelude::*;
@@ -17,7 +16,7 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
 use pgwire::types::format::FormatOptions;
 
-use super::{arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type};
+use super::{PARAM_ZONE, arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type, params};
 
 pub async fn encode_dataframe(
     df: DataFrame,
@@ -71,7 +70,7 @@ where
     T::try_from(value).map_err(|_| out_of_range_error("INT", value, target))
 }
 
-fn coerce_int_value(value: Option<i64>, target: &DataType) -> PgWireResult<ScalarValue> {
+pub(crate) fn coerce_int_value(value: Option<i64>, target: &DataType) -> PgWireResult<ScalarValue> {
     match target {
         DataType::Int8 => Ok(ScalarValue::Int8(
             value.map(|n| checked_int_cast(n, target)).transpose()?,
@@ -160,37 +159,6 @@ fn numeric_scalar(
     })
 }
 
-/// A binary array (array_send's form: its dimension count, a flag, the element
-/// oid, then each dimension's length and lower bound) whose elements, each at
-/// least its 4-byte length, need more bytes than the message holds fails with
-/// 22P03 before its decoder sizes a vector by the header's count, as
-/// PostgreSQL's array_recv refuses it ("insufficient data left in message").
-fn array_fits(raw: &[u8]) -> PgWireResult<()> {
-    let word = |i: usize| {
-        let b = raw.get(4 * i..4 * i + 4)?;
-        Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    let fits = || -> Option<bool> {
-        let dims = usize::try_from(word(0)?).ok()?;
-        let header = 12usize.checked_add(dims.checked_mul(8)?)?;
-        let mut elements = 1u64;
-        for d in 0..dims {
-            let length = u64::try_from(word(3 + 2 * d)?).ok()?;
-            elements = elements.checked_mul(length)?;
-        }
-        let left = raw.len().checked_sub(header)? as u64;
-        Some(dims == 0 || elements.checked_mul(4)? <= left)
-    };
-    match fits() {
-        Some(true) => Ok(()),
-        _ => Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-            "ERROR".to_owned(),
-            "22P03".to_owned(),
-            "insufficient data left in message".to_owned(),
-        )))),
-    }
-}
-
 /// A bound array as a list of `element`'s scalars, a NULL array as a NULL list.
 fn listed<T>(
     values: Option<Vec<Option<T>>>,
@@ -209,7 +177,7 @@ fn listed<T>(
 /// A bound numeric[] exactly, as a bound numeric is (`numeric_scalar`): every
 /// element at the array's widest scale, in a decimal of 38 digits when each
 /// fits there, else of 76; past 76 it is numeric_value_out_of_range (22003).
-fn numeric_list(
+pub(crate) fn numeric_list(
     values: Option<Vec<Option<crate::numeric::NumericParam>>>,
 ) -> PgWireResult<ScalarValue> {
     let Some(values) = values else {
@@ -289,7 +257,7 @@ fn numeric_list(
 /// A numeric past the 76 digits a bound decimal holds as PostgreSQL's
 /// numeric_value_out_of_range, and a binary one whose digit is not base 10000
 /// as its invalid_binary_representation, rather than a parse error.
-fn numeric_range(e: PgWireError) -> PgWireError {
+pub(crate) fn numeric_range(e: PgWireError) -> PgWireError {
     let code = match &e {
         PgWireError::FailedToParseParameter(source) => {
             if source
@@ -315,7 +283,10 @@ fn numeric_range(e: PgWireError) -> PgWireError {
     )))
 }
 
-fn coerce_float_value(value: Option<f64>, target: &DataType) -> PgWireResult<ScalarValue> {
+pub(crate) fn coerce_float_value(
+    value: Option<f64>,
+    target: &DataType,
+) -> PgWireResult<ScalarValue> {
     match target {
         DataType::Int8 => Ok(ScalarValue::Int8(
             value.map(|n| checked_float_cast(n, target)).transpose()?,
@@ -345,67 +316,6 @@ fn coerce_float_value(value: Option<f64>, target: &DataType) -> PgWireResult<Sca
         DataType::Float64 => Ok(ScalarValue::Float64(value)),
         _ => Err(invalid_parameter_error(format!(
             "Cannot coerce float value to {:?}",
-            target
-        ))),
-    }
-}
-
-fn coerce_timestamp_value(
-    value: Option<NaiveDateTime>,
-    target: &DataType,
-) -> PgWireResult<ScalarValue> {
-    match target {
-        DataType::Timestamp(TimeUnit::Second, _) => Ok(ScalarValue::TimestampSecond(
-            value.map(|t| t.and_utc().timestamp()),
-            None,
-        )),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok(ScalarValue::TimestampMillisecond(
-            value.map(|t| t.and_utc().timestamp_millis()),
-            None,
-        )),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(ScalarValue::TimestampMicrosecond(
-            value.map(|t| t.and_utc().timestamp_micros()),
-            None,
-        )),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(ScalarValue::TimestampNanosecond(
-            value.and_then(|t| t.and_utc().timestamp_nanos_opt()),
-            None,
-        )),
-        _ => Err(invalid_parameter_error(format!(
-            "Cannot coerce TIMESTAMP to {:?}",
-            target
-        ))),
-    }
-}
-
-fn coerce_timestamptz_value(
-    value: Option<DateTime<FixedOffset>>,
-    target: &DataType,
-) -> PgWireResult<ScalarValue> {
-    match target {
-        DataType::Timestamp(unit, tz) => {
-            let tz = tz.clone();
-            match unit {
-                TimeUnit::Second => Ok(ScalarValue::TimestampSecond(
-                    value.map(|t| t.timestamp()),
-                    tz,
-                )),
-                TimeUnit::Millisecond => Ok(ScalarValue::TimestampMillisecond(
-                    value.map(|t| t.timestamp_millis()),
-                    tz,
-                )),
-                TimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(
-                    value.map(|t| t.timestamp_micros()),
-                    tz,
-                )),
-                TimeUnit::Nanosecond => Ok(ScalarValue::TimestampNanosecond(
-                    value.and_then(|t| t.timestamp_nanos_opt()),
-                    tz,
-                )),
-            }
-        }
-        _ => Err(invalid_parameter_error(format!(
-            "Cannot coerce TIMESTAMPTZ to {:?}",
             target
         ))),
     }
@@ -701,8 +611,10 @@ where
         // types (e.g. tokio-postgres); it carries the semantically-typed
         // overrides (oid-alias, pgvector) that the physical Arrow mapping
         // would otherwise lose.
-        if let Some(ty) = pg_type_hint {
-            Ok(ty.clone())
+        if let Some(ty) = pg_type_hint
+            && ty != Type::UNKNOWN
+        {
+            Ok(ty)
         } else if let Some(ty) = server_type
             && *ty != Type::UNKNOWN
         {
@@ -732,7 +644,12 @@ where
             (pg_type.kind(), portal.parameters.get(i))
             && portal.parameter_format.is_binary(i)
         {
-            array_fits(raw)?;
+            params::array_header(raw, &pg_type)?;
+        }
+        // A text-format value of a type the server's input reads.
+        if let Some(value) = params::text_value(portal, i, &pg_type, inferenced_type)? {
+            deserialized_params.push(value);
+            continue;
         }
         // enumerate all supported parameter types and deserialize the
         // type to ScalarValue, with data coercion when server-inferred
@@ -791,7 +708,7 @@ where
                 }
             }
             Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
-                let value = portal.parameter::<String>(i, &pg_type)?;
+                let value = params::text(portal, i)?;
                 match inferenced_type {
                     Some(DataType::LargeUtf8) => {
                         deserialized_params.push(ScalarValue::LargeUtf8(value));
@@ -839,63 +756,25 @@ where
                     .map_err(numeric_range)?;
                 deserialized_params.push(numeric_scalar(value, inferenced_type)?);
             }
-            Type::TIMESTAMP => {
-                let value = portal.parameter::<NaiveDateTime>(i, &pg_type)?;
-                match inferenced_type {
-                    Some(target) => {
-                        deserialized_params.push(coerce_timestamp_value(value, target)?);
-                    }
-                    None => {
-                        deserialized_params.push(ScalarValue::TimestampMicrosecond(
-                            value.map(|t| t.and_utc().timestamp_micros()),
-                            None,
-                        ));
-                    }
-                }
-            }
-            Type::TIMESTAMPTZ => {
-                let value = portal.parameter::<DateTime<FixedOffset>>(i, &pg_type)?;
-                match inferenced_type {
-                    Some(target) => {
-                        deserialized_params.push(coerce_timestamptz_value(value, target)?);
-                    }
-                    None => {
-                        deserialized_params.push(ScalarValue::TimestampMicrosecond(
-                            value.map(|t| t.timestamp_micros()),
-                            None,
-                        ));
-                    }
-                }
+            Type::TIMESTAMP | Type::TIMESTAMPTZ => {
+                let value = portal
+                    .parameter::<params::PgTimestamp>(i, &pg_type)
+                    .map_err(params::coded)?;
+                let zone = (pg_type == Type::TIMESTAMPTZ).then(|| PARAM_ZONE.into());
+                let at = ScalarValue::TimestampMicrosecond(value.map(|t| t.0), zone);
+                deserialized_params.push(params::coerced(at, inferenced_type)?);
             }
             Type::DATE => {
-                let value = portal.parameter::<NaiveDate>(i, &pg_type)?;
-                deserialized_params
-                    .push(ScalarValue::Date32(value.map(Date32Type::from_naive_date)));
+                let value = portal
+                    .parameter::<params::PgDate>(i, &pg_type)
+                    .map_err(params::coded)?;
+                deserialized_params.push(ScalarValue::Date32(value.map(|d| d.0)));
             }
             Type::TIME => {
-                let value = portal.parameter::<NaiveTime>(i, &pg_type)?;
-
-                let ns = value.map(|t| {
-                    t.num_seconds_from_midnight() as i64 * 1_000_000_000 + t.nanosecond() as i64
-                });
-
-                let scalar_value = match inferenced_type {
-                    Some(DataType::Time64(TimeUnit::Nanosecond)) => {
-                        ScalarValue::Time64Nanosecond(ns)
-                    }
-                    Some(DataType::Time64(TimeUnit::Microsecond)) => {
-                        ScalarValue::Time64Microsecond(ns.map(|ns| (ns / 1_000) as _))
-                    }
-                    Some(DataType::Time32(TimeUnit::Millisecond)) => {
-                        ScalarValue::Time32Millisecond(ns.map(|ns| (ns / 1_000_000) as _))
-                    }
-                    Some(DataType::Time32(TimeUnit::Second)) => {
-                        ScalarValue::Time32Second(ns.map(|ns| (ns / 1_000_000_000) as _))
-                    }
-                    _ => ScalarValue::Time64Nanosecond(ns),
-                };
-
-                deserialized_params.push(scalar_value);
+                let value = portal
+                    .parameter::<params::PgTime>(i, &pg_type)
+                    .map_err(params::coded)?;
+                deserialized_params.push(params::time_at(value.map(|t| t.0), inferenced_type)?);
             }
             Type::UUID => {
                 let value = portal.parameter::<String>(i, &pg_type)?;
@@ -1062,24 +941,17 @@ where
                     }
                 }
             }
-            Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => {
-                let value = portal.parameter::<Vec<Option<String>>>(i, &pg_type)?;
-                match value {
-                    Some(values) => {
-                        let scalar_values: Vec<ScalarValue> =
-                            values.into_iter().map(ScalarValue::Utf8).collect();
-                        deserialized_params.push(ScalarValue::List(
-                            ScalarValue::new_list_nullable(&scalar_values, &DataType::Utf8),
-                        ));
-                    }
-                    None => {
-                        deserialized_params.push(ScalarValue::new_null_list(
-                            DataType::Utf8,
-                            true,
-                            1,
-                        ));
-                    }
-                }
+            Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY => {
+                let value = portal
+                    .parameter::<Vec<Option<params::PgText>>>(i, &pg_type)
+                    .map_err(params::coded)?;
+                let text = |t: Option<params::PgText>| ScalarValue::Utf8(t.map(|t| t.0));
+                let list = listed(value, text, DataType::Utf8);
+                deserialized_params.push(params::coerced(list, inferenced_type)?);
+            }
+            Type::BYTEA_ARRAY => {
+                let value = portal.parameter::<Vec<Option<Vec<u8>>>>(i, &pg_type)?;
+                deserialized_params.push(listed(value, ScalarValue::Binary, DataType::Binary));
             }
             Type::INTERVAL_ARRAY => {
                 let value = portal.parameter::<Vec<Option<Interval>>>(i, &pg_type)?;
@@ -1122,20 +994,31 @@ where
                 deserialized_params.push(numeric_list(value)?);
             }
             Type::DATE_ARRAY => {
-                let value = portal.parameter::<Vec<Option<NaiveDate>>>(i, &pg_type)?;
-                let days =
-                    |d: Option<NaiveDate>| ScalarValue::Date32(d.map(Date32Type::from_naive_date));
+                let value = portal
+                    .parameter::<Vec<Option<params::PgDate>>>(i, &pg_type)
+                    .map_err(params::coded)?;
+                let days = |d: Option<params::PgDate>| ScalarValue::Date32(d.map(|d| d.0));
                 deserialized_params.push(listed(value, days, DataType::Date32));
             }
-            Type::TIMESTAMP_ARRAY => {
-                let value = portal.parameter::<Vec<Option<NaiveDateTime>>>(i, &pg_type)?;
-                let micros = |t: Option<NaiveDateTime>| {
-                    ScalarValue::TimestampMicrosecond(
-                        t.map(|t| t.and_utc().timestamp_micros()),
-                        None,
-                    )
+            Type::TIMESTAMP_ARRAY | Type::TIMESTAMPTZ_ARRAY => {
+                let value = portal
+                    .parameter::<Vec<Option<params::PgTimestamp>>>(i, &pg_type)
+                    .map_err(params::coded)?;
+                let zone: Option<Arc<str>> =
+                    (pg_type == Type::TIMESTAMPTZ_ARRAY).then(|| PARAM_ZONE.into());
+                let micros = |t: Option<params::PgTimestamp>| {
+                    ScalarValue::TimestampMicrosecond(t.map(|t| t.0), zone.clone())
                 };
-                let t = DataType::Timestamp(TimeUnit::Microsecond, None);
+                let t = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
+                deserialized_params.push(listed(value, micros, t));
+            }
+            Type::TIME_ARRAY => {
+                let value = portal
+                    .parameter::<Vec<Option<params::PgTime>>>(i, &pg_type)
+                    .map_err(params::coded)?;
+                let micros =
+                    |t: Option<params::PgTime>| ScalarValue::Time64Microsecond(t.map(|t| t.0));
+                let t = DataType::Time64(TimeUnit::Microsecond);
                 deserialized_params.push(listed(value, micros, t));
             }
             // Advanced types
@@ -1169,30 +1052,11 @@ where
                     }
                 }
             }
-            // TODO: add more advanced types (composite types, ranges, etc.)
+            // A type the client gave and nothing here reads, or no type at
+            // all (a server types every parameter at Parse, so none reaches
+            // here from one): its text as it is, a NULL in its place.
             _ => {
-                // the client didn't provide type information and we are also
-                // unable to inference the type, or it's a type that we haven't
-                // supported:
-                //
-                // In this case we retry to resolve it as String or StringArray
-                let value = portal.parameter::<String>(i, &pg_type)?;
-                if let Some(value) = value {
-                    if value.starts_with('{') && value.ends_with('}') {
-                        // Looks like an array
-                        let items = value.trim_matches(|c| c == '{' || c == '}' || c == ' ');
-                        let items = items.split(',').map(|s| s.trim());
-                        let scalar_values: Vec<ScalarValue> = items
-                            .map(|s| ScalarValue::Utf8(Some(s.to_string())))
-                            .collect();
-
-                        deserialized_params.push(ScalarValue::List(
-                            ScalarValue::new_list_nullable(&scalar_values, &DataType::Utf8),
-                        ));
-                    } else {
-                        deserialized_params.push(ScalarValue::Utf8(Some(value)));
-                    }
-                }
+                deserialized_params.push(ScalarValue::Utf8(params::text(portal, i)?));
             }
         }
     }
@@ -1226,6 +1090,7 @@ mod tests {
     use rust_decimal::Decimal;
 
     use crate::datatypes::df::deserialize_parameters;
+    use crate::datatypes::params::{ParamInput, set_param_input};
     use datafusion::arrow::datatypes::Date32Type;
     use pgwire::error::PgWireError;
 
@@ -1278,12 +1143,172 @@ mod tests {
         ScalarValue::List(ScalarValue::new_list_nullable(values, &t))
     }
 
+    /// A stand-in for the server's text input of parameters, which the fork
+    /// does not have: a value by arrow's cast of its text, an array's elements
+    /// split at commas (`NULL` a NULL, quotes dropped).
+    fn with_stub_input() {
+        fn elements(text: &str) -> pgwire::error::PgWireResult<Vec<Option<String>>> {
+            let inner = text.trim_start_matches('{').trim_end_matches('}');
+            let element = |e: &str| (e != "NULL").then(|| e.trim_matches('"').to_owned());
+            Ok(inner
+                .split(',')
+                .filter(|e| !e.is_empty())
+                .map(element)
+                .collect())
+        }
+        fn value(text: &str, target: &DataType) -> pgwire::error::PgWireResult<ScalarValue> {
+            let cast = |text: Option<String>, t: &DataType| {
+                ScalarValue::Utf8(text)
+                    .cast_to(t)
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))
+            };
+            match target {
+                DataType::List(f) => {
+                    let items = elements(text)?.into_iter();
+                    let scalars = items
+                        .map(|e| cast(e, f.data_type()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(list(&scalars, f.data_type().clone()))
+                }
+                t => cast(Some(text.to_owned()), t),
+            }
+        }
+        set_param_input(ParamInput { value, elements });
+    }
+
+    fn portal_of(
+        values: Vec<Option<Bytes>>,
+        formats: Vec<i16>,
+        types: Vec<Option<Type>>,
+    ) -> Portal<&'static str> {
+        let bind = Bind::new(None, None, formats, values, vec![]);
+        let stmt = StoredStatement::new("id".into(), "s", types);
+        Portal::try_new(&bind, Arc::new(stmt)).unwrap()
+    }
+
+    fn code(portal: &Portal<&'static str>, inferred: Option<&DataType>) -> String {
+        match deserialize_parameters(portal, &[inferred]) {
+            Err(PgWireError::UserError(e)) => e.code,
+            other => panic!("expected an error with a SQLSTATE, got {other:?}"),
+        }
+    }
+
+    fn binary(raw: &[u8], pg_type: Type) -> Portal<&'static str> {
+        let raw = Some(Bytes::copy_from_slice(raw));
+        portal_of(vec![raw], vec![FORMAT_CODE_BINARY], vec![Some(pg_type)])
+    }
+
+    /// An array_send header and its elements' (length, bytes).
+    fn array_bytes(header: [i32; 5], elements: &[&[u8]]) -> Vec<u8> {
+        let mut out: Vec<u8> = header.iter().flat_map(|w| w.to_be_bytes()).collect();
+        for e in elements {
+            out.extend_from_slice(&(e.len() as i32).to_be_bytes());
+            out.extend_from_slice(e);
+        }
+        out
+    }
+
+    /// Why: a binary value PostgreSQL refuses must fail with its SQLSTATE, not
+    /// be stored: text or a text[] element holding NUL or invalid UTF-8
+    /// (22021, which text-format text gets too), a time past 23:59:59.999999,
+    /// a date or a timestamp past what the wire sends or one of PostgreSQL's
+    /// infinity sentinels (22008, where postgres-types wrapped 24:00:00 to
+    /// midnight and failed infinity with 22P02), and an array header whose
+    /// flags (22P03) or element oid (42804) array_recv refuses, or whose lower
+    /// bound a list can't keep (0A000, where `$1[1]` read another element).
+    #[test]
+    fn binary_values_postgresql_refuses_fail_with_its_sqlstate() {
+        assert_eq!(code(&binary(b"a\0b", Type::TEXT), None), "22021");
+        assert_eq!(code(&binary(&[0x61, 0xff], Type::VARCHAR), None), "22021");
+        let nul = array_bytes([1, 0, 25, 1, 1], &[b"a\0b".as_slice()]);
+        assert_eq!(code(&binary(&nul, Type::TEXT_ARRAY), None), "22021");
+        let text = Some(Bytes::from_static(b"a\0b"));
+        let text = portal_of(vec![text], vec![FORMAT_CODE_TEXT], vec![Some(Type::TEXT)]);
+        assert_eq!(code(&text, None), "22021");
+
+        let day_end = 86_400_000_000i64.to_be_bytes();
+        assert_eq!(code(&binary(&day_end, Type::TIME), None), "22008");
+        assert_eq!(
+            code(&binary(&(-1i64).to_be_bytes(), Type::TIME), None),
+            "22008"
+        );
+        // 262144-01-01, a day past the last the wire sends, as days since 2000.
+        let past = (95_026_602i32 - 10_957).to_be_bytes();
+        for raw in [past, i32::MAX.to_be_bytes(), i32::MIN.to_be_bytes()] {
+            assert_eq!(code(&binary(&raw, Type::DATE), None), "22008");
+        }
+        for raw in [i64::MAX.to_be_bytes(), i64::MIN.to_be_bytes()] {
+            assert_eq!(code(&binary(&raw, Type::TIMESTAMP), None), "22008");
+            assert_eq!(code(&binary(&raw, Type::TIMESTAMPTZ), None), "22008");
+        }
+        let infinite = array_bytes([1, 0, 1082, 1, 1], &[i32::MAX.to_be_bytes().as_slice()]);
+        assert_eq!(code(&binary(&infinite, Type::DATE_ARRAY), None), "22008");
+
+        let seven = 7i64.to_be_bytes();
+        let flags = array_bytes([1, 2, 20, 1, 1], &[seven.as_slice()]);
+        assert_eq!(code(&binary(&flags, Type::INT8_ARRAY), None), "22P03");
+        let element = array_bytes([1, 0, 23, 1, 1], &[seven.as_slice()]);
+        assert_eq!(code(&binary(&element, Type::INT8_ARRAY), None), "42804");
+        let bound = array_bytes([1, 0, 20, 1, 0], &[seven.as_slice()]);
+        assert_eq!(code(&binary(&bound, Type::INT8_ARRAY), None), "0A000");
+        let fine = array_bytes([1, 1, 20, 1, 1], &[seven.as_slice()]);
+        let int8 = [ScalarValue::Int64(Some(7))];
+        let portal = binary(&fine, Type::INT8_ARRAY);
+        assert_eq!(get_result(&portal, None), list(&int8, DataType::Int64));
+    }
+
+    /// Why: a parameter no type reaches (a client's unspecified one with no
+    /// server type, or one of a type nothing reads) binds as its text: a NULL
+    /// keeps its place, so the next parameter is not bound in it, and `{a,b}`
+    /// stays one text, never split into a list.
+    #[test]
+    fn an_untyped_parameter_is_its_text() {
+        let values = vec![None, Some(Bytes::from_static(b"{a,b}"))];
+        let types = vec![None, Some(Type::UNKNOWN)];
+        let portal = portal_of(values, vec![FORMAT_CODE_TEXT], types);
+        let ParamValues::List(bound) = deserialize_parameters(&portal, &[None, None]).unwrap()
+        else {
+            panic!("expected a list");
+        };
+        let bound: Vec<ScalarValue> = bound.into_iter().map(|v| v.value().clone()).collect();
+        let want = vec![
+            ScalarValue::Utf8(None),
+            ScalarValue::Utf8(Some("{a,b}".to_owned())),
+        ];
+        assert_eq!(bound, want);
+    }
+
+    /// Why: a text-format value is read by the server's input, given the
+    /// type's natural Arrow type, and then takes the plan's type as a binary
+    /// one does (an int2 compared with a bigint column binds as a bigint); a
+    /// text keeps its bytes, `''` and a bpchar's trailing spaces too.
+    #[test]
+    fn text_values_take_the_servers_input_and_the_plans_type() {
+        with_stub_input();
+        let portal = text_portal("7", Type::INT2);
+        assert_eq!(
+            get_result(&portal, Some(&DataType::Int64)),
+            ScalarValue::Int64(Some(7))
+        );
+        let portal = text_portal("01:00:00", Type::TIME);
+        assert_eq!(
+            get_result(&portal, None),
+            ScalarValue::Time64Nanosecond(Some(3_600_000_000_000))
+        );
+        let portal = text_portal("a''b  ", Type::BPCHAR);
+        assert_eq!(
+            get_result(&portal, None),
+            ScalarValue::Utf8(Some("a''b  ".to_owned()))
+        );
+    }
+
     /// Why: a client binds a list for `= ANY ($1)` (pgJDBC's setArray,
     /// Npgsql's and psycopg's lists), in binary or text; NULL elements, an
     /// empty array and a NULL one arrive as such, and a numeric[] exactly, at
     /// its widest scale (no element rounded).
     #[test]
     fn bound_arrays_keep_their_elements() {
+        with_stub_input();
         let int8 = [ScalarValue::Int64(Some(7)), ScalarValue::Int64(None)];
         let portal = make_portal(&vec![Some(7i64), None], Type::INT8_ARRAY);
         assert_eq!(get_result(&portal, None), list(&int8, DataType::Int64));
@@ -1344,11 +1369,6 @@ mod tests {
     /// tens of GiB and abort the node), for every array type decoded.
     #[test]
     fn an_array_header_past_its_message_fails_with_22p03() {
-        let mut header = BytesMut::new();
-        for word in [1i32, 0, 20, i32::MAX, 1] {
-            header.extend_from_slice(&word.to_be_bytes());
-        }
-        let header = header.freeze();
         for pg_type in [
             Type::INT8_ARRAY,
             Type::INT4_ARRAY,
@@ -1359,11 +1379,18 @@ mod tests {
             Type::DATE_ARRAY,
             Type::TIMESTAMP_ARRAY,
         ] {
+            let postgres_types::Kind::Array(member) = pg_type.kind() else {
+                panic!("{pg_type} is an array");
+            };
+            let mut header = BytesMut::new();
+            for word in [1i32, 0, member.oid() as i32, i32::MAX, 1] {
+                header.extend_from_slice(&word.to_be_bytes());
+            }
             let bind = Bind::new(
                 None,
                 None,
                 vec![FORMAT_CODE_BINARY],
-                vec![Some(header.clone())],
+                vec![Some(header.freeze())],
                 vec![],
             );
             let stmt = StoredStatement::new("id".into(), "s", vec![Some(pg_type.clone())]);
@@ -1379,7 +1406,8 @@ mod tests {
     }
 
     /// Why: a declared array parameter is typed as a list of its element's
-    /// declared type, so `id = ANY ($1)` binds; timestamptz[] is not declared.
+    /// declared type, so `id = ANY ($1)` binds, timestamptz[], time[], bytea[]
+    /// and bpchar[] too (they were untyped: a binary misread, or 22023).
     #[test]
     fn declared_arrays_are_lists() {
         use crate::datatypes::declared_param_type;
@@ -1396,7 +1424,20 @@ mod tests {
             declared_param_type(&Type::NUMERIC_ARRAY),
             list(DataType::Decimal128(38, 0))
         );
-        assert_eq!(declared_param_type(&Type::TIMESTAMPTZ_ARRAY), None);
+        let zoned = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        assert_eq!(declared_param_type(&Type::TIMESTAMPTZ_ARRAY), list(zoned));
+        assert_eq!(
+            declared_param_type(&Type::TIME_ARRAY),
+            list(DataType::Time64(TimeUnit::Microsecond))
+        );
+        assert_eq!(
+            declared_param_type(&Type::BYTEA_ARRAY),
+            list(DataType::Binary)
+        );
+        assert_eq!(
+            declared_param_type(&Type::BPCHAR_ARRAY),
+            list(DataType::Utf8)
+        );
     }
 
     // -- Basic types --
@@ -1742,6 +1783,8 @@ mod tests {
 
     // -- TIMESTAMPTZ coercion --
 
+    /// Why: a timestamptz the plan leaves untyped binds as a UTC instant, a
+    /// timestamptz, not a timestamp (Describe and the rows said timestamp).
     #[test]
     fn test_timestamptz_direct() {
         let ts = FixedOffset::east_opt(3600).unwrap().from_utc_datetime(
@@ -1752,7 +1795,7 @@ mod tests {
         let portal = make_portal(&ts, Type::TIMESTAMPTZ);
         assert_eq!(
             get_result(&portal, None),
-            ScalarValue::TimestampMicrosecond(Some(ts.timestamp_micros()), None)
+            ScalarValue::TimestampMicrosecond(Some(ts.timestamp_micros()), Some("UTC".into()))
         );
     }
 
