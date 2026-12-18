@@ -159,7 +159,7 @@ pub fn param_zone() -> Arc<str> {
 /// input by the server; numeric: a decimal of the widest precision, a bound
 /// value keeping its own precision and scale; timestamptz: a UTC instant), and
 /// the arrays of the bool, integer, float, text, varchar, bpchar, bytea,
-/// numeric, date, time, timestamp and timestamptz types, as lists of their
+/// numeric, date, time, timestamp and timestamptz types (and interval), as lists of their
 /// element types (`id = ANY ($1)` with an int8[] declared, as pgJDBC's
 /// setArray, Npgsql and psycopg bind a list). `None` for the rest (uuid, ...),
 /// which keep the type the plan infers.
@@ -198,6 +198,8 @@ pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
         Type::TIMESTAMP => DataType::Timestamp(TimeUnit::Microsecond, None),
         Type::TIMESTAMPTZ => DataType::Timestamp(TimeUnit::Microsecond, Some(param_zone())),
         Type::JSONB => crate::jsonb::variant_storage_type(),
+        // The server's interval input reads its text; a plan's interval is month-day-nano.
+        Type::INTERVAL => DataType::Interval(IntervalUnit::MonthDayNano),
         _ => return None,
     })
 }
