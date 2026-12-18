@@ -287,10 +287,7 @@ pub fn get_inferred_parameter_types(
 ///   the Int32 storage would imply, so drivers can bind their `u32` OID;
 /// * `pg.vector` columns (`INSERT ... VALUES ($1, $2)` into a `vector(n)
 ///   column): report the pgvector `vector` type (OID 16385) instead of the
-///   physical `float4[]`, so drivers can binary-encode the vector;
-/// * `pg.type` varchar and bpchar (a declared one, a varchar(n) or char(n)
-///   column's) and their arrays: report varchar, bpchar, `_varchar` or
-///   `_bpchar`, not text.
+///   physical `float4[]`, so drivers can binary-encode the vector.
 ///
 /// See the `pg.oid_alias` / `pg.vector` cross-crate contracts in arrow-pg.
 pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
@@ -314,10 +311,6 @@ pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
                     // jsonb: a Variant, or text its planner reads as jsonb input
                     if arrow_pg::jsonb::is_jsonb_field(field) {
                         overrides.insert(id.to_string(), Type::JSONB);
-                    }
-                    // varchar, bpchar and their arrays (`pg.type`), typmod aside
-                    if let Some(ty) = arrow_pg::datatypes::string_type(field) {
-                        overrides.insert(id.to_string(), ty);
                     }
                     // pgvector `vector`
                     #[cfg(feature = "pgvector")]
@@ -486,35 +479,6 @@ mod tests {
             plan.get_parameter_types().unwrap()["$1"],
             Some(DataType::Int64)
         );
-    }
-
-    /// A parameter declared varchar, bpchar or an array of them is described
-    /// so (it was text), and a column of its value too: a bpchar[] or
-    /// varchar[] result's binary element oid is its own, as PostgreSQL's.
-    #[tokio::test]
-    async fn declared_varchar_and_bpchar_are_described_so() {
-        let types = [
-            Some(Type::VARCHAR),
-            Some(Type::BPCHAR),
-            Some(Type::VARCHAR_ARRAY),
-            Some(Type::BPCHAR_ARRAY),
-        ];
-        let plan = planned("SELECT $1, $2, $3, $4", &types).await;
-        let overrides = parameter_override_types(&plan);
-        let want = [
-            Type::VARCHAR,
-            Type::BPCHAR,
-            Type::VARCHAR_ARRAY,
-            Type::BPCHAR_ARRAY,
-        ];
-        for (i, t) in want.iter().enumerate() {
-            assert_eq!(overrides.get(&format!("${}", i + 1)), Some(t));
-            let column = Arc::new(plan.schema().field(i).clone());
-            assert_eq!(
-                &arrow_pg::datatypes::field_into_pg_type(&column).unwrap(),
-                t
-            );
-        }
     }
 
     /// Why: a declared timestamptz less an interval is a timestamptz from the

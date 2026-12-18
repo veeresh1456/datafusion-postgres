@@ -9,12 +9,13 @@
 //! elements split by the server's array_in. Text, varchar, bpchar and an
 //! untyped value are their bytes, in either format.
 //!
-//! In the binary format the decoders are the wire's, with PostgreSQL's
-//! checks: text holding NUL or invalid UTF-8 fails with 22021 (as the server
-//! encoding's check does), a date or a timestamp past the range the wire sends
-//! (4714-11-24 BC to 262143-12-31) or one of PostgreSQL's infinity sentinels
-//! with 22008, a time past 23:59:59.999999 with 22008 (time_recv's range, less
-//! 24:00:00, which a time here can't hold).
+//! In the binary format the decoders are the wire's, with the checks that keep
+//! a value from being misread: text of invalid UTF-8 fails with 22021, a date
+//! or a timestamp outside the range the wire prints (0001-01-01, as a BC one
+//! would print as another day, to 262143-12-31) or one of PostgreSQL's
+//! infinity sentinels with 22008, a time past 23:59:59.999999 with 22008
+//! (time_recv's range, less 24:00:00, which a time here can't hold), and an
+//! interval holding PostgreSQL 17's infinity with 22008.
 
 use std::error::Error;
 use std::fmt;
@@ -62,9 +63,10 @@ pub fn set_param_input(input: ParamInput) -> bool {
     INPUT.set(input).is_ok()
 }
 
-/// A day and an instant as days and microseconds since 1970: PostgreSQL's
-/// first day, 4714-11-24 BC, and the last the wire sends (chrono's).
-const FIRST_DAY: i64 = -2_440_588;
+/// A day and an instant as days and microseconds since 1970: 0001-01-01, the
+/// first the wire prints (a BC one would print as another), and the last it
+/// sends (chrono's).
+const FIRST_DAY: i64 = -719_162;
 const LAST_DAY: i64 = 95_026_601;
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 /// PostgreSQL's epoch, 2000-01-01, in days and microseconds since 1970.
@@ -115,22 +117,22 @@ pub(crate) fn coded(e: PgWireError) -> PgWireError {
     }
 }
 
-/// `raw` as text: 22021 for invalid UTF-8 or a NUL, which PostgreSQL's text
-/// holds neither of.
+/// `raw` as text: 22021 for invalid UTF-8.
 fn checked_utf8(raw: &[u8]) -> Result<&str, BoxError> {
-    let bad = || ParamError::boxed("22021", "invalid byte sequence for encoding \"UTF8\"");
-    let text = std::str::from_utf8(raw).map_err(|_| bad())?;
-    match raw.contains(&0) {
-        true => Err(bad()),
-        false => Ok(text),
-    }
+    std::str::from_utf8(raw)
+        .map_err(|_| ParamError::boxed("22021", "invalid byte sequence for encoding \"UTF8\""))
 }
 
-/// A text, varchar or bpchar parameter, in either format, as its bytes.
-pub(crate) fn text<S>(portal: &Portal<S>, i: usize) -> PgWireResult<Option<String>> {
+/// A text, varchar or bpchar parameter, in either format, as its bytes; a
+/// `bpchar`'s without its trailing spaces, which bpchar ignores, so it is
+/// stored and compared as PostgreSQL's assignment and comparison read it.
+pub(crate) fn text<S>(portal: &Portal<S>, i: usize, bpchar: bool) -> PgWireResult<Option<String>> {
     match portal.parameters.get(i) {
         Some(Some(raw)) => checked_utf8(raw)
-            .map(|t| Some(t.to_owned()))
+            .map(|t| match bpchar {
+                true => Some(t.trim_end_matches(' ').to_owned()),
+                false => Some(t.to_owned()),
+            })
             .map_err(|e| coded(PgWireError::FailedToParseParameter(e))),
         _ => Ok(None),
     }
@@ -314,6 +316,17 @@ pub(crate) fn time_at(us: Option<i64>, inferred: Option<&DataType>) -> PgWireRes
     })
 }
 
+/// A binary interval: PostgreSQL 17's infinity (every field at its end)
+/// fails with 22008, as an interval here can't hold it and would compute it
+/// as a finite one.
+pub(crate) fn finite(i: Interval) -> PgWireResult<Interval> {
+    let fields = (i.months, i.days, i.microseconds);
+    match fields == (i32::MAX, i32::MAX, i64::MAX) || fields == (i32::MIN, i32::MIN, i64::MIN) {
+        true => Err(out_of_range("interval")),
+        false => Ok(i),
+    }
+}
+
 /// Implements the text form, which the server's input reads before a decoder
 /// is reached, as an error.
 macro_rules! binary_only {
@@ -411,37 +424,20 @@ binary_only!(PgTime);
 
 /// A binary array's header (array_send's: its dimension count, a flag, the
 /// element oid, then each dimension's length and lower bound) checked as
-/// PostgreSQL's array_recv checks it: flags other than 0 or 1 fail with 22P03,
-/// an element oid other than the declared array's element with 42804; and
-/// elements, each at least its 4-byte length, needing more bytes than the
-/// message holds with 22P03, before a decoder sizes a vector by the header's
-/// count. A lower bound other than 1 fails with 0A000: a list keeps none, so
-/// `$1[1]` would read another element; an empty array takes any.
-pub(crate) fn array_header(raw: &[u8], pg_type: &Type) -> PgWireResult<()> {
+/// PostgreSQL's array_recv checks it: elements, each at least its 4-byte
+/// length, needing more bytes than the message holds fail with 22P03, before a
+/// decoder sizes a vector by the header's count. A lower bound other than 1
+/// fails with 0A000: a list keeps none, so `$1[1]` would read another element;
+/// an empty array takes any.
+pub(crate) fn array_header(raw: &[u8]) -> PgWireResult<()> {
     let word = |i: usize| {
         let b = raw.get(4 * i..4 * i + 4)?;
         Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     };
     let insufficient = || user_error("22P03", "insufficient data left in message");
-    let (Some(dims), Some(flags), Some(element)) = (word(0), word(1), word(2)) else {
+    let (Some(dims), Some(_), Some(_)) = (word(0), word(1), word(2)) else {
         return Err(insufficient());
     };
-    if flags != 0 && flags != 1 {
-        return Err(user_error("22P03", "invalid array flags"));
-    }
-    if let postgres_types::Kind::Array(member) = pg_type.kind()
-        && element as u32 != member.oid()
-    {
-        return Err(user_error(
-            "42804",
-            format!(
-                "binary data has array element type {} instead of expected {} ({})",
-                element as u32,
-                member.oid(),
-                member.name()
-            ),
-        ));
-    }
     // The element count, when the message holds a length for each.
     let held = || -> Option<u64> {
         let dims = usize::try_from(dims).ok()?;

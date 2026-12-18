@@ -265,14 +265,13 @@ impl ExtendedQueryHandler for DfSessionService {
                 }
             }
 
+            // Analyzed and optimized once, as the DataFrame's physical planning
+            // does it (upstream #471): a second pass over an optimized plan read
+            // its folded literals anew (a char(n) column compared with
+            // `ARRAY['b  ', 'a']`'s text elements as bpchar).
             let plan = plan
                 .clone()
                 .replace_params_with_values(&param_values)
-                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-            let optimised = self
-                .session_context
-                .state()
-                .optimize(&plan)
                 .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
 
             let dataframe = {
@@ -280,7 +279,7 @@ impl ExtendedQueryHandler for DfSessionService {
                 if let Some(timeout_duration) = timeout {
                     tokio::time::timeout(
                         timeout_duration,
-                        self.session_context.execute_logical_plan(optimised),
+                        self.session_context.execute_logical_plan(plan),
                     )
                     .await
                     .map_err(|_| {
@@ -293,7 +292,7 @@ impl ExtendedQueryHandler for DfSessionService {
                     .map_err(|e| PgWireError::ApiError(Box::new(e)))?
                 } else {
                     self.session_context
-                        .execute_logical_plan(optimised)
+                        .execute_logical_plan(plan)
                         .await
                         .map_err(|e| PgWireError::ApiError(Box::new(e)))?
                 }

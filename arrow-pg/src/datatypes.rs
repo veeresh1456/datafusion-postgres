@@ -202,28 +202,19 @@ pub fn declared_param_type(pg_type: &Type) -> Option<DataType> {
     })
 }
 
-/// The field of a parameter declared `pg_type` ([`declared_param_type`]): a
-/// varchar or a bpchar, or a varchar[] or bpchar[] element, tagged
-/// [`PG_TYPE_KEY`] with its type (no typmod, as PostgreSQL types a parameter),
-/// so Describe names it and an array's binary element oid is its own; a text[]
-/// element tagged `text`, which a server compares as text, not as a char(n)
-/// column's bpchar (PostgreSQL's bpchar = text is text = text).
+/// The field of a parameter declared `pg_type` ([`declared_param_type`]); a
+/// text[] element tagged [`PG_TYPE_KEY`] `text`, which a server compares as
+/// text, not as a char(n) column's bpchar (PostgreSQL's bpchar = text is text
+/// = text).
 pub fn declared_param_field(pg_type: &Type) -> Option<Field> {
-    let t = declared_param_type(pg_type)?;
-    let tag = match *pg_type {
-        Type::VARCHAR | Type::VARCHAR_ARRAY => "varchar",
-        Type::BPCHAR | Type::BPCHAR_ARRAY => "bpchar",
-        Type::TEXT_ARRAY => "text",
-        _ => return Some(Field::new("", t, true)),
-    };
-    let metadata = std::collections::HashMap::from([(PG_TYPE_KEY.to_owned(), tag.to_owned())]);
-    Some(match t {
-        DataType::List(item) => {
-            let item = item.as_ref().clone().with_metadata(metadata);
-            Field::new("", DataType::List(Arc::new(item)), true)
+    match declared_param_type(pg_type)? {
+        DataType::List(item) if *pg_type == Type::TEXT_ARRAY => {
+            let text = (PG_TYPE_KEY.to_owned(), "text".to_owned());
+            let item = item.as_ref().clone().with_metadata([text].into());
+            Some(Field::new("", DataType::List(Arc::new(item)), true))
         }
-        t => Field::new("", t, true).with_metadata(metadata),
-    })
+        t => Some(Field::new("", t, true)),
+    }
 }
 
 /// Field metadata key marking an `Int32` Arrow field as a Postgres oid /
@@ -279,18 +270,6 @@ pub const PG_CHAR_KEY: &str = "pg.char";
 /// `n + 4` (-1 without `n`), and a `bpchar(n)` value is padded with spaces to
 /// `n` characters on output, as Postgres stores it.
 pub const PG_TYPE_KEY: &str = "pg.type";
-
-/// varchar, bpchar, varchar[] or bpchar[] for a field (or a list's element)
-/// tagged [`PG_TYPE_KEY`] so, whatever its typmod; `None` for any other.
-pub fn string_type(field: &Field) -> Option<Type> {
-    if let DataType::List(item) = field.data_type() {
-        return match pg_string_type(item)?.0 {
-            Type::VARCHAR => Some(Type::VARCHAR_ARRAY),
-            _ => Some(Type::BPCHAR_ARRAY),
-        };
-    }
-    pg_string_type(field).map(|(t, _)| t)
-}
 
 /// The declared string type in a field's [`PG_TYPE_KEY`] metadata, with its
 /// typmod; `None` for any other value.
@@ -398,7 +377,7 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         return Ok(Type::CHAR);
     }
 
-    if let Some(pg_type) = string_type(field) {
+    if let Some((pg_type, _)) = pg_string_type(field) {
         return Ok(pg_type);
     }
 

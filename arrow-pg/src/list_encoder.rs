@@ -46,7 +46,7 @@ use pg_interval::Interval as PgInterval;
 use pgwire::api::results::FieldInfo;
 use pgwire::error::{PgWireError, PgWireResult};
 
-use crate::encoder::Encoder;
+use crate::encoder::{Encoder, PgFloat};
 use crate::error::ToSqlError;
 use crate::numeric::NumericOut;
 use crate::struct_encoder::encode_structs;
@@ -99,8 +99,8 @@ get_primitive_list_value!(get_u64_list_value, UInt64Type, NumericOut, |val: u64|
         scale: 0,
     }
 });
-get_primitive_list_value!(get_f32_list_value, Float32Type, f32);
-get_primitive_list_value!(get_f64_list_value, Float64Type, f64);
+get_primitive_list_value!(get_f32_list_value, Float32Type, PgFloat<f32>, PgFloat);
+get_primitive_list_value!(get_f64_list_value, Float64Type, PgFloat<f64>, PgFloat);
 
 pub fn encode_list<T: Encoder>(
     encoder: &mut T,

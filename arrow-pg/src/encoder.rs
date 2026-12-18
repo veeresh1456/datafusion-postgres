@@ -382,9 +382,9 @@ impl<T: ToSqlText> ToSqlText for Trimmed<T> {
 }
 
 /// A float whose text is Postgres's `Infinity` and `-Infinity` (float8out), which drivers parse (Java's and .NET's
-/// parsers refuse pgwire's `inf`); every other value's text, and binary, is pgwire's.
+/// parsers refuse pgwire's `inf`), an array's element's too; every other value's text, and binary, is pgwire's.
 #[derive(Debug)]
-struct PgFloat<T>(T);
+pub(crate) struct PgFloat<T>(pub(crate) T);
 
 impl<T: ToSql> ToSql for PgFloat<T> {
     fn to_sql(
@@ -716,8 +716,12 @@ pub fn encode_value<T: Encoder>(
             encoder.encode_field(&get_u32_value(arr, idx).map(|x| x as i64), pg_field)?
         }
         DataType::UInt64 => encoder.encode_field(&get_u64_as_decimal_value(arr, idx), pg_field)?,
-        DataType::Float32 => encoder.encode_field(&get_f32_value(arr, idx).map(PgFloat), pg_field)?,
-        DataType::Float64 => encoder.encode_field(&get_f64_value(arr, idx).map(PgFloat), pg_field)?,
+        DataType::Float32 => {
+            encoder.encode_field(&get_f32_value(arr, idx).map(PgFloat), pg_field)?
+        }
+        DataType::Float64 => {
+            encoder.encode_field(&get_f64_value(arr, idx).map(PgFloat), pg_field)?
+        }
         DataType::Decimal128(_, s) => {
             encoder.encode_field(&get_numeric_128_value(arr, idx, *s), pg_field)?
         }

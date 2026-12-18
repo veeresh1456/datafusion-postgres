@@ -73,7 +73,7 @@ impl ScalarUDFImpl for ArrayEqAnyUDF {
     /// The array's elements and `x` as their common type, as DataFusion's
     /// array-and-element signature resolves it, but cast to it on both sides:
     /// that signature casts no decimal to another, so `numeric(5,2)` against
-    /// a list of numeric(38,20) failed to plan.
+    /// a list of bare numerics, numeric(38,10), failed to plan.
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let [array, x] = take_function_args(ARRAY_EQ_ANY, arg_types)?;
         let element = match array {

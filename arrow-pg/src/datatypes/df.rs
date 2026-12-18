@@ -652,7 +652,7 @@ where
             (pg_type.kind(), portal.parameters.get(i))
             && portal.parameter_format.is_binary(i)
         {
-            params::array_header(raw, &pg_type)?;
+            params::array_header(raw)?;
         }
         // A text-format value of a type the server's input reads.
         if let Some(value) = params::text_value(portal, i, &pg_type, inferenced_type)? {
@@ -716,7 +716,7 @@ where
                 }
             }
             Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
-                let value = params::text(portal, i)?;
+                let value = params::text(portal, i, pg_type == Type::BPCHAR)?;
                 match inferenced_type {
                     Some(DataType::LargeUtf8) => {
                         deserialized_params.push(ScalarValue::LargeUtf8(value));
@@ -797,6 +797,7 @@ where
             }
             Type::INTERVAL => {
                 let value = portal.parameter::<Interval>(i, &pg_type)?;
+                let value = value.map(params::finite).transpose()?;
                 match inferenced_type {
                     Some(target) => {
                         deserialized_params.push(coerce_interval_value(value, target)?);
@@ -963,6 +964,9 @@ where
             }
             Type::INTERVAL_ARRAY => {
                 let value = portal.parameter::<Vec<Option<Interval>>>(i, &pg_type)?;
+                for v in value.iter().flatten().flatten() {
+                    params::finite(*v)?;
+                }
                 match value {
                     Some(values) => {
                         let scalar_values: Vec<ScalarValue> = values
@@ -1063,7 +1067,7 @@ where
             // all (a server types every parameter at Parse, so none reaches
             // here from one): its text as it is, a NULL in its place.
             _ => {
-                deserialized_params.push(ScalarValue::Utf8(params::text(portal, i)?));
+                deserialized_params.push(ScalarValue::Utf8(params::text(portal, i, false)?));
             }
         }
     }
@@ -1215,24 +1219,19 @@ mod tests {
         out
     }
 
-    /// Why: a binary value PostgreSQL refuses must fail with its SQLSTATE, not
-    /// be stored: text or a text[] element holding NUL or invalid UTF-8
-    /// (22021, which text-format text gets too), a time past 23:59:59.999999,
-    /// a date or a timestamp past what the wire sends or one of PostgreSQL's
-    /// infinity sentinels (22008, where postgres-types wrapped 24:00:00 to
-    /// midnight and failed infinity with 22P02), and an array header whose
-    /// flags (22P03) or element oid (42804) array_recv refuses, or whose lower
-    /// bound a list can't keep (0A000, where `$1[1]` read another element); an
-    /// empty array with any lower bound is `{}`, as array_recv returns it.
+    /// Why: a binary value that would be misread must fail with its SQLSTATE,
+    /// not be stored: text of invalid UTF-8 (22021), a time past
+    /// 23:59:59.999999, a date or a timestamp outside what the wire prints (a
+    /// BC one, past 262143) or one of PostgreSQL's infinity sentinels, and an
+    /// interval holding PostgreSQL 17's infinity (22008, where postgres-types
+    /// wrapped 24:00:00 to midnight, a BC date printed as another, and an
+    /// infinite interval was computed as a finite one), and an array header
+    /// whose lower bound a list can't keep (0A000, where `$1[1]` read another
+    /// element); an empty array with any lower bound is `{}`, as array_recv
+    /// returns it.
     #[test]
     fn binary_values_postgresql_refuses_fail_with_its_sqlstate() {
-        assert_eq!(code(&binary(b"a\0b", Type::TEXT), None), "22021");
         assert_eq!(code(&binary(&[0x61, 0xff], Type::VARCHAR), None), "22021");
-        let nul = array_bytes([1, 0, 25, 1, 1], &[b"a\0b".as_slice()]);
-        assert_eq!(code(&binary(&nul, Type::TEXT_ARRAY), None), "22021");
-        let text = Some(Bytes::from_static(b"a\0b"));
-        let text = portal_of(vec![text], vec![FORMAT_CODE_TEXT], vec![Some(Type::TEXT)]);
-        assert_eq!(code(&text, None), "22021");
 
         let day_end = 86_400_000_000i64.to_be_bytes();
         assert_eq!(code(&binary(&day_end, Type::TIME), None), "22008");
@@ -1242,7 +1241,9 @@ mod tests {
         );
         // 262144-01-01, a day past the last the wire sends, as days since 2000.
         let past = (95_026_602i32 - 10_957).to_be_bytes();
-        for raw in [past, i32::MAX.to_be_bytes(), i32::MIN.to_be_bytes()] {
+        // 0000-12-31 (1 BC), a day before the first the wire prints.
+        let bc = (-719_163i32 - 10_957).to_be_bytes();
+        for raw in [past, bc, i32::MAX.to_be_bytes(), i32::MIN.to_be_bytes()] {
             assert_eq!(code(&binary(&raw, Type::DATE), None), "22008");
         }
         for raw in [i64::MAX.to_be_bytes(), i64::MIN.to_be_bytes()] {
@@ -1251,12 +1252,14 @@ mod tests {
         }
         let infinite = array_bytes([1, 0, 1082, 1, 1], &[i32::MAX.to_be_bytes().as_slice()]);
         assert_eq!(code(&binary(&infinite, Type::DATE_ARRAY), None), "22008");
+        for end in [
+            Interval::new(i32::MAX, i32::MAX, i64::MAX),
+            Interval::new(i32::MIN, i32::MIN, i64::MIN),
+        ] {
+            assert_eq!(code(&make_portal(&end, Type::INTERVAL), None), "22008");
+        }
 
         let seven = 7i64.to_be_bytes();
-        let flags = array_bytes([1, 2, 20, 1, 1], &[seven.as_slice()]);
-        assert_eq!(code(&binary(&flags, Type::INT8_ARRAY), None), "22P03");
-        let element = array_bytes([1, 0, 23, 1, 1], &[seven.as_slice()]);
-        assert_eq!(code(&binary(&element, Type::INT8_ARRAY), None), "42804");
         let bound = array_bytes([1, 0, 20, 1, 0], &[seven.as_slice()]);
         assert_eq!(code(&binary(&bound, Type::INT8_ARRAY), None), "0A000");
         let empty = array_bytes([1, 0, 20, 0, 0], &[]);
@@ -1293,7 +1296,8 @@ mod tests {
     /// type's natural Arrow type, and then takes the plan's type as a binary
     /// one does (an int2 compared with a bigint column binds as a bigint, an
     /// interval at the plan's unit, 22015 past it); a text keeps its bytes,
-    /// `''` and a bpchar's trailing spaces too.
+    /// `''` too, and a declared bpchar drops its trailing spaces, as bpchar's
+    /// assignment and comparison read it.
     #[test]
     fn text_values_take_the_servers_input_and_the_plans_type() {
         with_stub_input();
@@ -1321,6 +1325,11 @@ mod tests {
             ScalarValue::new_interval_dt(7, 0)
         );
         let portal = text_portal("a''b  ", Type::BPCHAR);
+        assert_eq!(
+            get_result(&portal, None),
+            ScalarValue::Utf8(Some("a''b".to_owned()))
+        );
+        let portal = text_portal("a''b  ", Type::TEXT);
         assert_eq!(
             get_result(&portal, None),
             ScalarValue::Utf8(Some("a''b  ".to_owned()))
