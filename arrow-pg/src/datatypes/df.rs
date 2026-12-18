@@ -1255,6 +1255,8 @@ mod tests {
         for end in [
             Interval::new(i32::MAX, i32::MAX, i64::MAX),
             Interval::new(i32::MIN, i32::MIN, i64::MIN),
+            // 3,000,000 hours: finite, past what nanoseconds hold.
+            Interval::new(0, 0, 3_000_000 * 3_600_000_000),
         ] {
             assert_eq!(code(&make_portal(&end, Type::INTERVAL), None), "22008");
         }

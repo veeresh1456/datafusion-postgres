@@ -318,10 +318,13 @@ pub(crate) fn time_at(us: Option<i64>, inferred: Option<&DataType>) -> PgWireRes
 
 /// A binary interval: PostgreSQL 17's infinity (every field at its end)
 /// fails with 22008, as an interval here can't hold it and would compute it
-/// as a finite one.
+/// as a finite one; so does a time part past what nanoseconds hold (about
+/// 2,562,047 hours), which every decoder multiplies by 1000.
 pub(crate) fn finite(i: Interval) -> PgWireResult<Interval> {
     let fields = (i.months, i.days, i.microseconds);
-    match fields == (i32::MAX, i32::MAX, i64::MAX) || fields == (i32::MIN, i32::MIN, i64::MIN) {
+    let infinite =
+        fields == (i32::MAX, i32::MAX, i64::MAX) || fields == (i32::MIN, i32::MIN, i64::MIN);
+    match infinite || i.microseconds.checked_mul(1000).is_none() {
         true => Err(out_of_range("interval")),
         false => Ok(i),
     }
