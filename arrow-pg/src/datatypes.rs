@@ -210,7 +210,7 @@ pub fn declared_param_field(pg_type: &Type) -> Option<Field> {
     match declared_param_type(pg_type)? {
         DataType::List(item) if *pg_type == Type::TEXT_ARRAY => {
             let text = (PG_TYPE_KEY.to_owned(), "text".to_owned());
-            let item = item.as_ref().clone().with_metadata([text].into());
+            let item = item.as_ref().clone().with_metadata([text]);
             Some(Field::new("", DataType::List(Arc::new(item)), true))
         }
         t => Some(Field::new("", t, true)),
