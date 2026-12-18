@@ -214,6 +214,7 @@ impl QueryHook for PgVectorInsertHook {
         sql: &Statement,
         session_context: &SessionContext,
         _client: &(dyn ClientInfo + Send + Sync),
+        param_types: &[Option<datafusion::arrow::datatypes::FieldRef>],
     ) -> Option<PgWireResult<LogicalPlan>> {
         let mut statement = sql.clone();
         if !rewrite_insert(session_context, &mut statement).await {
@@ -222,9 +223,10 @@ impl QueryHook for PgVectorInsertHook {
 
         let state = session_context.state();
         let plan = state
-            .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(
-                statement,
-            )))
+            .statement_to_plan_with_param_types(
+                datafusion::sql::parser::Statement::Statement(Box::new(statement)),
+                param_types.to_vec(),
+            )
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)));
         Some(plan)

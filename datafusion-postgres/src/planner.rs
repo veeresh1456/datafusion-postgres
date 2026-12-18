@@ -13,62 +13,42 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::analyzer::type_coercion::coerce_union_schema;
 use datafusion::prelude::Expr;
-use datafusion::sql::sqlparser;
 use pgwire::api::Type;
 
-/// `statement` as a PREPARE of its leading parameters the client declared a
-/// date, time, timestamp or timestamptz, and those before them declared as
-/// a type the planner types alike (bool, int2/4/8, float4/8, bytea, the
-/// datetimes), so DataFusion's planner takes those types before it types any
-/// use from another operand, as PostgreSQL fixes a declared type before it
-/// analyzes the statement: DataFusion types `$1` in `$1 - interval '1 day'` as
-/// the interval otherwise, and `... = timestamptz` then fails to plan. Plan it
-/// with `statement_to_plan` and take its input ([`unprepared`]). A statement
-/// with no such parameter is returned as it is.
-pub fn prepared(
-    statement: sqlparser::ast::Statement,
-    types: &[Option<Type>],
-) -> sqlparser::ast::Statement {
-    use sqlparser::ast::{DataType as Sql, TimezoneInfo};
-    let sql = |t: &Type| {
-        Some(match *t {
-            Type::BOOL => Sql::Boolean,
-            Type::INT2 => Sql::SmallInt(None),
-            Type::INT4 => Sql::Integer(None),
-            Type::INT8 => Sql::BigInt(None),
-            Type::FLOAT4 => Sql::Real,
-            Type::FLOAT8 => Sql::DoublePrecision,
-            Type::BYTEA => Sql::Bytea,
-            Type::DATE => Sql::Date,
-            Type::TIME => Sql::Time(None, TimezoneInfo::None),
-            Type::TIMESTAMP => Sql::Timestamp(None, TimezoneInfo::None),
-            Type::TIMESTAMPTZ => Sql::Timestamp(None, TimezoneInfo::WithTimeZone),
-            _ => return None,
-        })
-    };
-    let leading: Vec<Sql> = types
-        .iter()
-        .map_while(|t| t.as_ref().and_then(sql))
-        .collect();
-    let datetime = |t: &Sql| matches!(t, Sql::Date | Sql::Time(..) | Sql::Timestamp(..));
-    let Some(last) = leading.iter().rposition(datetime) else {
-        return statement;
-    };
-    sqlparser::ast::Statement::Prepare {
-        name: sqlparser::ast::Ident::new("wynd_parse"),
-        data_types: leading.into_iter().take(last + 1).collect(),
-        statement: Box::new(statement),
-    }
+/// Whether a type the client declared at Parse is taken only where no use of
+/// the parameter types it (11b): text, varchar and bpchar, their arrays text[]
+/// and varchar[], and jsonb, so that pgJDBC's setString (varchar) and a driver
+/// that sends every value as text bind numbers and dates; and `unknown`, which
+/// is unspecified, as in PostgreSQL.
+pub fn typed_by_use(t: &Type) -> bool {
+    matches!(
+        *t,
+        Type::UNKNOWN
+            | Type::TEXT
+            | Type::VARCHAR
+            | Type::BPCHAR
+            | Type::JSONB
+            | Type::TEXT_ARRAY
+            | Type::VARCHAR_ARRAY
+    )
 }
 
-/// The plan of a [`prepared`] statement: its PREPARE's input.
-pub fn unprepared(plan: LogicalPlan) -> LogicalPlan {
-    match plan {
-        LogicalPlan::Statement(datafusion::logical_expr::Statement::Prepare(p)) => {
-            Arc::unwrap_or_clone(p.input)
-        }
-        plan => plan,
-    }
+/// The types each parameter is planned with from the start
+/// (`SessionState::statement_to_plan_with_param_types`), as PostgreSQL fixes a
+/// declared type before it analyzes the statement, so a use never types a
+/// declared parameter from its other operand (`$1 - interval '1 day'` with
+/// $1 declared timestamptz is a timestamptz): each declared type's field
+/// ([`arrow_pg::datatypes::declared_param_field`]), and None for an
+/// unspecified parameter, one [`typed_by_use`], and a type with no declared
+/// field, which planning infers from their uses.
+pub fn planning_types(types: &[Option<Type>]) -> Vec<Option<FieldRef>> {
+    types
+        .iter()
+        .map(|t| {
+            let t = t.as_ref().filter(|t| !typed_by_use(t))?;
+            arrow_pg::datatypes::declared_param_field(t).map(Arc::new)
+        })
+        .collect()
 }
 
 /// The plan with its parameters typed as the client declared them at Parse
@@ -103,16 +83,7 @@ pub fn with_declared_types(plan: LogicalPlan, types: &[Option<Type>]) -> Result<
         .filter_map(|(i, t)| {
             let t = t.as_ref()?;
             let id = format!("${}", i + 1);
-            let kept = matches!(
-                *t,
-                Type::TEXT
-                    | Type::VARCHAR
-                    | Type::BPCHAR
-                    | Type::JSONB
-                    | Type::TEXT_ARRAY
-                    | Type::VARCHAR_ARRAY
-            );
-            if kept && !untyped(&id) {
+            if typed_by_use(t) && !untyped(&id) {
                 return None;
             }
             let field = arrow_pg::datatypes::declared_param_field(t)?;
@@ -546,22 +517,29 @@ mod tests {
         }
     }
 
-    /// Why: a declared timestamp less an interval is a timestamp, as
-    /// PostgreSQL types a declared parameter before it analyzes the statement;
-    /// DataFusion typed `$1` as the interval, and the comparison failed to plan.
+    /// Why: a declared timestamptz less an interval is a timestamptz from the
+    /// planning on, as PostgreSQL types a declared parameter before it
+    /// analyzes the statement, after a varchar too (pgJDBC's setString then
+    /// setObject(OffsetDateTime)); DataFusion typed `$2` as the interval, and a
+    /// comparison with a timestamptz failed to plan. The plan is the one
+    /// handlers.rs's Parse makes, before `with_declared_types`.
     #[tokio::test]
-    async fn a_declared_timestamp_less_an_interval_plans() {
+    async fn a_declared_timestamptz_less_an_interval_is_planned_so() {
         let ctx = SessionContext::new();
         let parser = datafusion_pg_catalog::sql::PostgresCompatibilityParser::new();
-        let sql = "SELECT ($1 - INTERVAL '1 day') = TIMESTAMP '2023-12-31 12:00:00'";
-        let types = [Some(Type::TIMESTAMP)];
-        let statement = prepared(parser.parse(sql).unwrap().remove(0), &types);
+        let sql = "SELECT $1 = 'a' AND ($2 - INTERVAL '1 day') > $2";
+        let types = [Some(Type::VARCHAR), Some(Type::TIMESTAMPTZ)];
+        let statement = parser.parse(sql).unwrap().remove(0);
         let statement = datafusion::sql::parser::Statement::Statement(Box::new(statement));
-        let plan = unprepared(ctx.state().statement_to_plan(statement).await.unwrap());
-        let plan = with_declared_types(plan, &types).unwrap();
-        let typed = plan.get_parameter_types().unwrap().remove("$1").flatten();
-        let declared = arrow_pg::datatypes::declared_param_type(&Type::TIMESTAMP);
-        assert_eq!(typed, declared);
+        let plan = ctx
+            .state()
+            .statement_to_plan_with_param_types(statement, planning_types(&types))
+            .await
+            .unwrap();
+        let mut typed = plan.get_parameter_types().unwrap();
+        let zoned = arrow_pg::datatypes::declared_param_type(&Type::TIMESTAMPTZ);
+        assert_eq!(typed.remove("$2").flatten(), zoned);
+        assert_eq!(typed.remove("$1").flatten(), Some(DataType::Utf8));
     }
 
     /// `id = ANY ($1)` with an int8[] or a text[] declared (pgJDBC's setArray,

@@ -29,6 +29,42 @@ postgres-types = "0.2"
 rust_decimal = { version = "1.42", features = ["db-postgres"] }
 tokio = { version = "1", default-features = false }
 
+# The user's DataFusion fork (wynd-param-types-1), as wynd pins it: the Parse plans its parameters at their
+# declared types (`SessionState::statement_to_plan_with_param_types`).
+[patch.crates-io]
+datafusion = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-catalog = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-catalog-listing = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-common = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-common-runtime = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-datasource = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-datasource-arrow = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-datasource-avro = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-datasource-csv = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-datasource-json = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-datasource-parquet = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-doc = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-execution = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-expr = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-expr-common = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-functions = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-functions-aggregate = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-functions-aggregate-common = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-functions-nested = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-functions-table = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-functions-window = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-functions-window-common = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-macros = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-optimizer = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-physical-expr = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-physical-expr-adapter = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-physical-expr-common = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-physical-optimizer = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-physical-plan = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-pruning = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-session = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+datafusion-sql = { git = "https://github.com/veeresh1456/datafusion", rev = "9f023343fe5824d038f5c196ec7d5dd8dd88ab75" }
+
 [profile.release]
 strip = true
 opt-level = "z"

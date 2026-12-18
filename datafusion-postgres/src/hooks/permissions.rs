@@ -118,6 +118,7 @@ impl QueryHook for PermissionsHook {
         _stmt: &Statement,
         _session_context: &SessionContext,
         _client: &(dyn ClientInfo + Send + Sync),
+        _param_types: &[Option<datafusion::arrow::datatypes::FieldRef>],
     ) -> Option<PgWireResult<LogicalPlan>> {
         None
     }

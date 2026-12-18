@@ -56,12 +56,15 @@ pub trait QueryHook: Send + Sync {
         client: &mut dyn HookClient,
     ) -> Option<PgWireResult<Response>>;
 
-    /// called at extended query parse phase, for generating `LogicalPlan`from statement
+    /// called at extended query parse phase, for generating `LogicalPlan`from statement;
+    /// `param_types` are the types its parameters are planned with
+    /// (`planner::planning_types`), for a hook that plans the statement itself
     async fn handle_extended_parse_query(
         &self,
         sql: &Statement,
         session_context: &SessionContext,
         client: &(dyn ClientInfo + Send + Sync),
+        param_types: &[Option<datafusion::arrow::datatypes::FieldRef>],
     ) -> Option<PgWireResult<LogicalPlan>>;
 
     /// called at extended query execute phase, for query execution

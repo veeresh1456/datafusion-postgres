@@ -27,6 +27,7 @@ use tokio_rustls::rustls::{self, ServerConfig};
 use handlers::HandlerFactory;
 pub use handlers::{DfSessionService, Parser};
 pub use hooks::QueryHook;
+pub use planner::typed_by_use;
 
 /// re-exports
 pub use arrow_pg;

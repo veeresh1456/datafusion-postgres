@@ -379,9 +379,10 @@ impl QueryParser for Parser {
         let context = &self.session_context;
         let state = context.state();
 
+        let params = planner::planning_types(types);
         for hook in &self.query_hooks {
             if let Some(logical_plan) = hook
-                .handle_extended_parse_query(&statement, context, client)
+                .handle_extended_parse_query(&statement, context, client, &params)
                 .await
             {
                 let logical_plan = planner::with_declared_types(logical_plan?, types)
@@ -390,11 +391,12 @@ impl QueryParser for Parser {
             }
         }
 
-        let planned = planner::prepared(statement.clone(), types);
         let logical_plan = state
-            .statement_to_plan(Statement::Statement(Box::new(planned)))
+            .statement_to_plan_with_param_types(
+                Statement::Statement(Box::new(statement.clone())),
+                params,
+            )
             .await
-            .map(planner::unprepared)
             .and_then(|plan| planner::with_declared_types(plan, types))
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         Ok(Some((query, Some((statement, logical_plan)))))
@@ -505,6 +507,7 @@ mod tests {
             _statement: &sqlparser::ast::Statement,
             _session_context: &SessionContext,
             _client: &(dyn ClientInfo + Send + Sync),
+            _param_types: &[Option<datafusion::arrow::datatypes::FieldRef>],
         ) -> Option<PgWireResult<LogicalPlan>> {
             None
         }

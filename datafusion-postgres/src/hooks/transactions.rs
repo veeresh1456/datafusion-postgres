@@ -57,6 +57,7 @@ impl QueryHook for TransactionStatementHook {
         stmt: &Statement,
         _session_context: &SessionContext,
         _client: &(dyn ClientInfo + Send + Sync),
+        _param_types: &[Option<datafusion::arrow::datatypes::FieldRef>],
     ) -> Option<PgWireResult<LogicalPlan>> {
         // We don't generate logical plan for these statements
         if matches!(
