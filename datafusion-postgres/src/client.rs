@@ -1,7 +1,6 @@
-use datafusion::common::plan_err;
+use datafusion::common::format::ExplainStatementOptions;
 use datafusion::prelude::{DataFrame, SessionContext};
-use datafusion::sql::parser::{DFParser, Statement};
-use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::parser::{ExplainStatement, Statement};
 use pgwire::api::ClientInfo;
 use pgwire::error::{PgWireError, PgWireResult};
 
@@ -48,8 +47,8 @@ where
 }
 
 /// `statement` as DataFusion plans it. It plans a parsed EXPLAIN without its
-/// parenthesized options (`EXPLAIN (ANALYZE, VERBOSE) q`), which its own parser
-/// reads: here from a text that holds no more than them.
+/// parenthesized options (`EXPLAIN (ANALYZE, VERBOSE) q`), which only its own
+/// parser reads: here they are read as it does.
 fn with_explain_options(
     statement: datafusion::sql::sqlparser::ast::Statement,
 ) -> datafusion::error::Result<Statement> {
@@ -58,18 +57,10 @@ fn with_explain_options(
             options: Some(options),
             statement,
             ..
-        } if !options.is_empty() => {
-            let options: Vec<String> = options.iter().map(ToString::to_string).collect();
-            let text = format!("EXPLAIN ({}) SELECT 1", options.join(", "));
-            let mut parsed = DFParser::parse_sql_with_dialect(&text, &PostgreSqlDialect {})?;
-            match parsed.pop_front() {
-                Some(Statement::Explain(mut explain)) => {
-                    explain.statement = Box::new(Statement::Statement(statement));
-                    Ok(Statement::Explain(explain))
-                }
-                _ => plan_err!("EXPLAIN's options are not read"),
-            }
-        }
+        } if !options.is_empty() => Ok(Statement::Explain(ExplainStatement {
+            options: ExplainStatementOptions::from_utility_options(&options)?,
+            statement: Box::new(Statement::Statement(statement)),
+        })),
         statement => Ok(Statement::Statement(Box::new(statement))),
     }
 }

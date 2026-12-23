@@ -8,8 +8,8 @@
 //! - a chain of more than [`LEFT_DEEP`] ANDs or ORs is balanced, its terms in
 //!   order (PostgreSQL's grammar flattens it), and so is a run of more than
 //!   [`MAX_LEVELS`] `UNION ALL`;
-//! - other nesting past [`MAX_LEVELS`], and more than [`MAX_OPEN_JOINS`] JOINs
-//!   waiting for their ON, are refused with `RecursionLimitExceeded` (54001);
+//! - other nesting past [`MAX_LEVELS`], a nested join counting for
+//!   [`NESTED_JOIN_LEVELS`], is refused with `RecursionLimitExceeded` (54001);
 //! - a text that may be deep is parsed on a stack sized for it, where a tree that
 //!   is refused, or half built when the parse fails, is dropped too.
 
@@ -30,10 +30,18 @@ use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
 /// DuckDB's `max_expression_depth`, both 1,000.
 pub const MAX_LEVELS: usize = 1000;
 
-/// The most JOINs at once that wait for their ON or USING (`a JOIN b JOIN c ON ..
-/// ON ..`; `a JOIN b ON .. JOIN c ON ..` never has more than one). Parsing one
-/// takes about 7 KB of stack and planning it 15 KB, far more than another level.
-const MAX_OPEN_JOINS: usize = 200;
+/// A nested join's levels: parsing one takes about 7 KB of stack and planning it
+/// 15 KB, far more than another level. So at most 200 JOINs wait for their ON or
+/// USING at once (`a JOIN b JOIN c ON .. ON ..`); `a JOIN b ON .. JOIN c ON ..`
+/// nests none.
+const NESTED_JOIN_LEVELS: usize = 5;
+
+/// The most JOINs in a statement, nested or not: each gets stack for the parse.
+const MAX_JOINS: usize = 10_000;
+
+/// The most `COLUMNS (` in a statement: JSON_TABLE's own and one for each NESTED
+/// in it, which the parse nests uncounted and no visitor shows.
+const MAX_COLUMNS: usize = 100;
 
 /// The longest chain of ANDs or ORs left as sqlparser builds it, a level for each
 /// term: an OR evaluates a term on the rows the terms before it leave, so another
@@ -45,7 +53,10 @@ const LEFT_DEEP: usize = 100;
 /// bytes in a release build.
 const STACK_PER_LEVEL: usize = 128;
 
-/// Stack for the parse itself, with as many joins and `NESTED` as are allowed.
+/// Stack for each JOIN: the parse of one inside another takes about 7 KB.
+const STACK_PER_JOIN: usize = 8 * 1024;
+
+/// Stack for the rest of the parse: sqlparser's own recursion and NESTED.
 const STACK_BASE: usize = 4 * 1024 * 1024;
 
 /// The statements of `sql`, in PostgreSQL's dialect.
@@ -69,15 +80,15 @@ pub(super) fn parse_tokens<T: VisitMut>(
     tokens: Vec<TokenWithSpan>,
     parse: impl FnOnce(&mut Parser<'_>) -> Result<T, ParserError>,
 ) -> Result<T, ParserError> {
-    let levels = Scan::levels(&tokens)?;
+    let (levels, joins) = scan(&tokens)?;
     let mut parser = Parser::new(&PostgreSqlDialect {}).with_tokens_with_locations(tokens);
     // Most statements, and an INSERT of any number of literals: nothing to balance
-    // or to refuse.
+    // or to refuse, as each JOIN is one of these tokens too.
     if levels < LEFT_DEEP {
         return parse(&mut parser);
     }
     // The current stack if it has the room.
-    let stack = STACK_BASE + levels * STACK_PER_LEVEL;
+    let stack = STACK_BASE + levels * STACK_PER_LEVEL + joins * STACK_PER_JOIN;
     stacker::maybe_grow(stack, stack, || {
         let mut tree = parse(&mut parser)?;
         match tree.visit(&mut Limits::default()) {
@@ -87,127 +98,49 @@ pub(super) fn parse_tokens<T: VisitMut>(
     })
 }
 
-/// What a text's tokens show before the parse. Where a word may be a name or a
-/// keyword, it is read as the one that gives more open joins.
-#[derive(Default)]
-struct Scan {
-    /// The tokens that may add a level to the tree: operators and keywords.
-    levels: usize,
-    /// The run of array dimensions (`[]`, `[3]`), levels of a type, and the
-    /// `COLUMNS (` of JSON_TABLE, one for each NESTED: no visitor shows either.
-    dimensions: usize,
-    columns: usize,
-    /// The JOINs waiting for their ON or USING, here and where each open
-    /// parenthesis began: its end ends the joins in it.
-    joins: usize,
-    groups: Vec<usize>,
-    /// What the last token was.
-    last: Last,
-    /// An OPERATOR's parenthesis is open: its end is no operand's.
-    operator: bool,
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Last {
-    /// The end of a name or an operand: an ON or a CROSS after it is the keyword.
-    Operand,
-    /// JOIN, AS or a period: the word after it is a name, even an ON.
-    BeforeName,
-    /// CROSS or NATURAL: its JOIN waits for nothing.
-    NoCondition,
-    Columns,
-    #[default]
-    Other,
-}
-
-impl Scan {
-    /// The number of tokens that may add a level, or an error if a shape that the
-    /// tree's walk can't refuse is too deep.
-    fn levels(tokens: &[TokenWithSpan]) -> Result<usize, ParserError> {
-        let mut scan = Scan::default();
-        for token in tokens.iter().map(|t| &t.token) {
-            if matches!(token, Token::Whitespace(_)) {
-                continue;
-            }
-            scan.last = scan.token(token);
-            if scan.joins > MAX_OPEN_JOINS || scan.dimensions.max(scan.columns) > MAX_LEVELS {
-                return Err(ParserError::RecursionLimitExceeded);
-            }
-        }
-        Ok(scan.levels)
-    }
-
-    fn token(&mut self, token: &Token) -> Last {
-        if !matches!(token, Token::LBracket | Token::RBracket | Token::Number(..)) {
-            self.dimensions = 0;
+/// What a text's tokens show before the parse: how many may add a level to the
+/// tree (operators and keywords), and the most JOINs in one of its statements. An
+/// error if there are too many of these, or of what no visitor of the tree shows:
+/// `COLUMNS (`, and a run of array dimensions (`[]`, `[3]`), levels of a type.
+fn scan(tokens: &[TokenWithSpan]) -> Result<(usize, usize), ParserError> {
+    let (mut levels, mut most_joins) = (0, 0);
+    let (mut joins, mut columns, mut dimensions) = (0, 0, 0);
+    let mut last = Keyword::NoKeyword;
+    for token in tokens.iter().map(|t| &t.token) {
+        let mut keyword = Keyword::NoKeyword;
+        match token {
+            Token::Whitespace(_) => continue,
+            Token::LBracket | Token::RBracket | Token::Number(..) => {}
+            _ => dimensions = 0,
         }
         match token {
-            Token::Word(w) if self.last == Last::BeforeName && w.keyword != Keyword::LATERAL => {
-                Last::Operand
-            }
-            Token::Word(w) => self.keyword(w.keyword),
+            Token::Word(w) => keyword = w.keyword,
+            Token::RBracket => dimensions += 1,
+            Token::LParen => columns += usize::from(last == Keyword::COLUMNS),
+            Token::SemiColon => (joins, columns) = (0, 0),
             Token::Number(..)
             | Token::SingleQuotedString(_)
             | Token::EscapedStringLiteral(_)
             | Token::DollarQuotedString(_)
-            | Token::Placeholder(_) => Last::Operand,
-            Token::LParen => {
-                self.columns += usize::from(self.last == Last::Columns);
-                self.groups.push(self.joins);
-                Last::Other
-            }
-            Token::RParen => {
-                self.joins = self.groups.pop().unwrap_or(self.joins);
-                match mem::take(&mut self.operator) {
-                    true => Last::Other,
-                    false => Last::Operand,
-                }
-            }
-            Token::RBracket => {
-                self.dimensions += 1;
-                Last::Operand
-            }
-            Token::Period => Last::BeforeName,
-            Token::Comma | Token::LBracket | Token::SemiColon => Last::Other,
-            _ => {
-                self.levels += 1;
-                Last::Other
-            }
+            | Token::Placeholder(_)
+            | Token::Comma
+            | Token::Period
+            | Token::RParen
+            | Token::LBracket => {}
+            _ => levels += 1,
+        }
+        match keyword {
+            Keyword::NoKeyword | Keyword::NULL | Keyword::TRUE | Keyword::FALSE => {}
+            _ => levels += 1,
+        }
+        joins += usize::from(keyword == Keyword::JOIN);
+        most_joins = most_joins.max(joins);
+        last = keyword;
+        if joins > MAX_JOINS || columns > MAX_COLUMNS || dimensions > MAX_LEVELS {
+            return Err(ParserError::RecursionLimitExceeded);
         }
     }
-
-    fn keyword(&mut self, keyword: Keyword) -> Last {
-        let last = self.last;
-        let last = match keyword {
-            Keyword::NoKeyword | Keyword::NULL | Keyword::TRUE | Keyword::FALSE | Keyword::END => {
-                return Last::Operand;
-            }
-            Keyword::CROSS | Keyword::NATURAL if last == Last::Operand => Last::NoCondition,
-            Keyword::INNER | Keyword::LEFT | Keyword::RIGHT | Keyword::FULL | Keyword::OUTER
-                if last == Last::NoCondition =>
-            {
-                last
-            }
-            Keyword::JOIN | Keyword::STRAIGHT_JOIN => {
-                self.joins += usize::from(last != Last::NoCondition);
-                Last::BeforeName
-            }
-            Keyword::ON | Keyword::USING if last == Last::Operand => {
-                let outside = self.groups.last().copied().unwrap_or_default();
-                self.joins = outside.max(self.joins.saturating_sub(1));
-                Last::Other
-            }
-            Keyword::AS | Keyword::LATERAL => Last::BeforeName,
-            Keyword::COLUMNS => Last::Columns,
-            Keyword::OPERATOR => {
-                self.operator = true;
-                Last::Other
-            }
-            _ => Last::Other,
-        };
-        self.levels += 1;
-        last
-    }
+    Ok((levels, most_joins))
 }
 
 /// Balances a tree's chains and stops at the first node past [`MAX_LEVELS`], in
@@ -233,10 +166,15 @@ impl Limits {
         self.path.last().cloned().unwrap_or_default()
     }
 
-    fn enter(&mut self, sets: usize, join: Option<BinaryOperator>) -> ControlFlow<()> {
+    fn enter(
+        &mut self,
+        levels: usize,
+        sets: usize,
+        join: Option<BinaryOperator>,
+    ) -> ControlFlow<()> {
         let at = self.at();
         let level = Level {
-            levels: at.levels + 1,
+            levels: at.levels + levels,
             sets: at.sets + sets,
             join,
         };
@@ -270,15 +208,19 @@ impl VisitorMut for Limits {
         {
             balance_terms(expr, op);
         }
-        self.enter(0, join)
+        self.enter(1, 0, join)
     }
 
     fn post_visit_expr(&mut self, _: &mut Expr) -> ControlFlow<()> {
         self.leave()
     }
 
-    fn pre_visit_table_factor(&mut self, _: &mut TableFactor) -> ControlFlow<()> {
-        self.enter(0, None)
+    fn pre_visit_table_factor(&mut self, table: &mut TableFactor) -> ControlFlow<()> {
+        let levels = match table {
+            TableFactor::NestedJoin { .. } => NESTED_JOIN_LEVELS,
+            _ => 1,
+        };
+        self.enter(levels, 0, None)
     }
 
     fn post_visit_table_factor(&mut self, _: &mut TableFactor) -> ControlFlow<()> {
@@ -286,7 +228,7 @@ impl VisitorMut for Limits {
     }
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        self.enter(set_operations(&mut query.body), None)
+        self.enter(1, set_operations(&mut query.body), None)
     }
 
     fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
@@ -505,36 +447,22 @@ mod tests {
         let joins = |join: &str, n: usize, on: &str| {
             format!("SELECT * FROM t{}{}", join.repeat(n), on.repeat(n))
         };
-        // Each JOIN has its condition, or needs none, before the next.
-        for join in [
-            " JOIN t ON true",
-            " LEFT OUTER JOIN t AS x ON x.a = 1",
-            " FULL JOIN LATERAL (SELECT 1 FROM t JOIN t ON true) AS x USING (a)",
-            " JOIN s.join USING (a)",
-            " CROSS JOIN t",
-            " NATURAL LEFT JOIN t",
-        ] {
-            assert!(!refused(&joins(join, 300, "")), "300 of {join}");
+        // Parsed inside each other, with a condition or without. The JOINs in the
+        // subquery only add stack: a debug build parses one in more of it than
+        // `STACK_PER_JOIN`, a release build's.
+        let table = format!(" JOIN (SELECT 1 FROM t{}) AS x", " CROSS JOIN t".repeat(7));
+        for on in ["", " ON true"] {
+            assert!(!refused(&joins(&table, 200, on)), "200, then {on}");
+            for n in [201, 1_000] {
+                assert!(refused(&joins(&table, n, on)), "{n}, then {on}");
+            }
         }
-        assert!(!refused(&joins(" JOIN t", 100, " ON true")));
-        // The others are parsed inside each other. An ON that is a name, or another
-        // construct's, is no JOIN's condition, nor is a CROSS that is a name.
-        for (join, on) in [
-            (" JOIN t", ""),
-            (" JOIN t", " ON true"),
-            (" LEFT JOIN t", " USING (a)"),
-            (" JOIN on", ""),
-            (" JOIN t AS on", ""),
-            (" JOIN s.using", ""),
-            (" JOIN \"on\"", ""),
-            (" JOIN cross", ""),
-            (" JOIN t AS natural", ""),
-            (" JOIN (SELECT DISTINCT ON (a) a FROM t) AS x", ""),
-            (" JOIN t JOIN t ON on", ""),
-            (" JOIN t JOIN t ON a OPERATOR(pg_catalog.=) on", ""),
-        ] {
-            assert!(refused(&joins(join, 3_000, on)), "3,000 of {join}{on}");
-        }
+        // Each has its condition before the next, whatever its words.
+        assert!(!refused(&joins(" JOIN t date ON true", 201, "")));
+
+        let flat = joins(" CROSS JOIN t", 6_000, "");
+        assert!(!refused(&format!("{flat}; {flat}")));
+        assert!(refused(&joins(" CROSS JOIN t", MAX_JOINS + 1, "")));
     }
 
     #[test]
