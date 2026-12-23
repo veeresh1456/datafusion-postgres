@@ -1,4 +1,7 @@
+use datafusion::common::plan_err;
 use datafusion::prelude::{DataFrame, SessionContext};
+use datafusion::sql::parser::{DFParser, Statement};
+use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use pgwire::api::ClientInfo;
 use pgwire::error::{PgWireError, PgWireResult};
 
@@ -24,10 +27,10 @@ where
 }
 
 /// Plan and run the parsed `statement` from its syntax tree, as the extended
-/// protocol's Parse does, honoring `statement_timeout`; an EXPLAIN with
-/// options from its text. Printed and parsed
-/// again, a statement can lose what the rewrite rules gave it: a lambda prints
-/// as `x -> e`, which the PostgreSQL dialect reads as the JSON arrow.
+/// protocol's Parse does, honoring `statement_timeout`. Printed and parsed
+/// again, a statement can lose what the rewrite rules gave it (a lambda prints
+/// as `x -> e`, which the PostgreSQL dialect reads as the JSON arrow) and the
+/// bounds of its parse (`datafusion_pg_catalog::sql::parse_statements`).
 pub(crate) async fn execute_parsed<C>(
     client: &C,
     session_context: &SessionContext,
@@ -36,22 +39,39 @@ pub(crate) async fn execute_parsed<C>(
 where
     C: ClientInfo + ?Sized,
 {
-    // DataFusion plans a parsed EXPLAIN without its parenthesized options
-    // (`EXPLAIN (ANALYZE, VERBOSE) q`); its own parser reads them from text.
-    if let datafusion::sql::sqlparser::ast::Statement::Explain {
-        options: Some(options),
-        ..
-    } = &statement
-        && !options.is_empty()
-    {
-        return timed(client, session_context.sql(&statement.to_string())).await;
-    }
-    let statement = datafusion::sql::parser::Statement::Statement(Box::new(statement));
     timed(client, async {
+        let statement = with_explain_options(statement)?;
         let plan = session_context.state().statement_to_plan(statement).await?;
         session_context.execute_logical_plan(plan).await
     })
     .await
+}
+
+/// `statement` as DataFusion plans it. It plans a parsed EXPLAIN without its
+/// parenthesized options (`EXPLAIN (ANALYZE, VERBOSE) q`), which its own parser
+/// reads: here from a text that holds no more than them.
+fn with_explain_options(
+    statement: datafusion::sql::sqlparser::ast::Statement,
+) -> datafusion::error::Result<Statement> {
+    match statement {
+        datafusion::sql::sqlparser::ast::Statement::Explain {
+            options: Some(options),
+            statement,
+            ..
+        } if !options.is_empty() => {
+            let options: Vec<String> = options.iter().map(ToString::to_string).collect();
+            let text = format!("EXPLAIN ({}) SELECT 1", options.join(", "));
+            let mut parsed = DFParser::parse_sql_with_dialect(&text, &PostgreSqlDialect {})?;
+            match parsed.pop_front() {
+                Some(Statement::Explain(mut explain)) => {
+                    explain.statement = Box::new(Statement::Statement(statement));
+                    Ok(Statement::Explain(explain))
+                }
+                _ => plan_err!("EXPLAIN's options are not read"),
+            }
+        }
+        statement => Ok(Statement::Statement(Box::new(statement))),
+    }
 }
 
 async fn timed<C, F>(client: &C, run: F) -> PgWireResult<DataFrame>
