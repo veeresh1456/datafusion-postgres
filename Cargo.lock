@@ -2267,6 +2267,7 @@ dependencies = [
  "futures",
  "log",
  "postgres-types",
+ "stacker",
  "tokio",
 ]
 

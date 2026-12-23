@@ -444,8 +444,7 @@ impl PostgresCompatibilityParser {
             .collect()
     }
 
-    fn parse_tokens(&self, tokens: Vec<Token>) -> Result<Vec<Statement>, ParserError> {
-        let parser = Parser::new(&PostgreSqlDialect {});
+    fn parse_tokens(&self, input: &str, tokens: Vec<Token>) -> Result<Vec<Statement>, ParserError> {
         // Convert tokens to TokenWithSpan with dummy spans
         let tokens_with_spans: Vec<TokenWithSpan> = tokens
             .into_iter()
@@ -454,14 +453,12 @@ impl PostgresCompatibilityParser {
                 span: datafusion::sql::sqlparser::tokenizer::Span::empty(),
             })
             .collect();
-        parser
-            .with_tokens_with_locations(tokens_with_spans)
-            .parse_statements()
+        super::bounded::parse_tokens(input.len(), tokens_with_spans, |p| p.parse_statements())
     }
 
     pub fn parse(&self, input: &str) -> Result<Vec<Statement>, ParserError> {
         let tokens = self.maybe_replace_tokens(input)?;
-        let statements = self.parse_tokens(tokens)?;
+        let statements = self.parse_tokens(input, tokens)?;
 
         let statements: Vec<_> = statements.into_iter().map(|s| self.rewrite(s)).collect();
         Ok(statements)

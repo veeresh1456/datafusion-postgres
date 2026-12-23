@@ -1,4 +1,6 @@
+mod bounded;
 mod parser;
+pub use bounded::{MAX_LEVELS, parse_statements, parse_with};
 pub use parser::PostgresCompatibilityParser;
 pub mod rules;
 
