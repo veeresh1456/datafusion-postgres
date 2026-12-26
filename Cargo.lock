@@ -1359,7 +1359,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-schema 60.2.0",
@@ -1437,7 +1437,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "async-trait",
@@ -1485,7 +1485,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "async-trait",
@@ -1532,7 +1532,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-ipc 60.2.0",
@@ -1569,7 +1569,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "futures",
  "log",
@@ -1609,7 +1609,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "async-compression",
@@ -1669,7 +1669,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-ipc 60.2.0",
@@ -1692,7 +1692,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-avro"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-avro",
@@ -1738,7 +1738,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "async-trait",
@@ -1783,7 +1783,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "async-trait",
@@ -1805,7 +1805,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-schema 60.2.0",
@@ -1842,7 +1842,7 @@ checksum = "347363d91e6c0c14ca2affa39434ed40bc7a2b84f2d9adbbb81a68dff406b763"
 [[package]]
 name = "datafusion-doc"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 
 [[package]]
 name = "datafusion-execution"
@@ -1873,7 +1873,7 @@ dependencies = [
 [[package]]
 name = "datafusion-execution"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-buffer 60.2.0",
@@ -1920,7 +1920,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-schema 60.2.0",
@@ -1955,7 +1955,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "datafusion-common 56.0.0",
@@ -1994,7 +1994,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-buffer 60.2.0",
@@ -2047,7 +2047,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-select 60.2.0",
@@ -2081,7 +2081,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "datafusion-common 56.0.0",
@@ -2092,7 +2092,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-ord 60.2.0",
@@ -2132,7 +2132,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "async-trait",
@@ -2164,7 +2164,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "datafusion-common 56.0.0",
@@ -2190,7 +2190,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "datafusion-common 56.0.0",
  "datafusion-physical-expr-common 56.0.0",
@@ -2210,7 +2210,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "datafusion-doc 56.0.0",
  "quote",
@@ -2239,7 +2239,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "chrono",
@@ -2314,7 +2314,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-schema 60.2.0",
@@ -2331,6 +2331,8 @@ dependencies = [
  "petgraph",
  "recursive",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "tokio",
 ]
 
@@ -2352,7 +2354,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "datafusion-common 56.0.0",
@@ -2383,7 +2385,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "chrono",
@@ -2419,7 +2421,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "datafusion-common 56.0.0",
@@ -2475,7 +2477,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-data 60.2.0",
@@ -2567,7 +2569,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "datafusion-common 56.0.0",
@@ -2597,7 +2599,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow-schema 60.2.0",
  "async-trait",
@@ -2612,7 +2614,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.0.0"
-source = "git+https://github.com/veeresh1456/datafusion?rev=9f023343fe5824d038f5c196ec7d5dd8dd88ab75#9f023343fe5824d038f5c196ec7d5dd8dd88ab75"
+source = "git+https://github.com/veeresh1456/datafusion?rev=c584b5ec71703cd406110576221cb3499ccd4926#c584b5ec71703cd406110576221cb3499ccd4926"
 dependencies = [
  "arrow 60.2.0",
  "arrow-schema 60.2.0",
