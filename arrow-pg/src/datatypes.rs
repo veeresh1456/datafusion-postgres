@@ -453,6 +453,19 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
     }
 }
 
+/// Key prefix, before the field's own name, of the metadata in which our DataFusion fork keeps the name a query wrote
+/// for an output that has another's (`datafusion_common::metadata::written_name`; a crates.io DataFusion has none).
+const WRITTEN_NAME_PREFIX: &str = "datafusion.written_name:";
+
+/// The column's name as the query wrote it: `v` for the second of `SELECT v, v::float8`, a field called `v:1`.
+fn written_name(field: &Field) -> &str {
+    field
+        .metadata()
+        .iter()
+        .find(|(key, _)| key.strip_prefix(WRITTEN_NAME_PREFIX) == Some(field.name().as_str()))
+        .map_or(field.name().as_str(), |(_, written)| written.as_str())
+}
+
 pub fn arrow_schema_to_pg_fields(
     schema: &Schema,
     format: &Format,
@@ -468,8 +481,9 @@ pub fn arrow_schema_to_pg_fields(
             let col_format = format.format_for(idx);
 
             let typmod = pg_string_type(f).map_or(-1, |(_, typmod)| typmod);
-            let mut field_info = FieldInfo::new(f.name().into(), None, None, pg_type, col_format)
-                .with_type_modifier(typmod);
+            let mut field_info =
+                FieldInfo::new(written_name(f).into(), None, None, pg_type, col_format)
+                    .with_type_modifier(typmod);
             if let Some(data_format_options) = &data_format_options {
                 field_info = field_info.with_format_options(data_format_options.clone());
             }

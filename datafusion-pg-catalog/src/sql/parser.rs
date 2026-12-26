@@ -8,7 +8,6 @@ use datafusion::sql::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::tokenizer::Token;
 use datafusion::sql::sqlparser::tokenizer::TokenWithSpan;
 
-use super::rules::AliasDuplicatedProjectionRewrite;
 use super::rules::CurrentUserVariableToSessionUserFunctionCall;
 use super::rules::FixVersionColumnName;
 use super::rules::PrependUnqualifiedPgTableName;
@@ -311,7 +310,6 @@ impl PostgresCompatibilityParser {
             // The blacklist substitution in `parse()` runs before any of
             // these rules, so by the time they see the statement any
             // blacklisted fragment has already been replaced.
-            Arc::new(AliasDuplicatedProjectionRewrite),
             Arc::new(ResolveUnqualifiedIdentifier),
             Arc::new(RewriteArrayAnyAllOperation),
             Arc::new(PrependUnqualifiedPgTableName),
