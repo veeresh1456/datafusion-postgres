@@ -9,7 +9,6 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 use datafusion::sql::sqlparser::tokenizer::TokenWithSpan;
 
 use super::rules::CurrentUserVariableToSessionUserFunctionCall;
-use super::rules::FixVersionColumnName;
 use super::rules::PrependUnqualifiedPgTableName;
 use super::rules::ResolveUnqualifiedIdentifier;
 use super::rules::RewriteArrayAnyAllOperation;
@@ -320,7 +319,6 @@ impl PostgresCompatibilityParser {
             // Resolve forward oid-alias casts (`'x'::regclass`, ...) to oid
             // values.
             Arc::new(RewriteRegCastToSubquery::new()),
-            Arc::new(FixVersionColumnName),
         ];
 
         Self {
